@@ -77,7 +77,7 @@ LRESULT CALLBACK FixtureProc(HWND window, UINT message, WPARAM wp, LPARAM lp) {
 
 void Pump() {
     MSG msg{};
-    while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+    for (int remaining = 256; remaining && PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE); --remaining) {
         DispatchMessageW(&msg);
     }
     DwmFlush();
@@ -90,12 +90,17 @@ HWND MakeWindow(PCWSTR name, COLORREF color, DWORD style = WS_OVERLAPPEDWINDOW,
     return window;
 }
 
-COLORREF SamplePreview(const Layout& layout, int slot) {
+POINT PreviewCenter(const Layout& layout, int slot, const PanelPose& pose = {}) {
     const auto area = layout.Preview(slot);
-    const int x = layout.bounds.left + static_cast<int>(std::lround((area.left + area.right) / 2 * layout.scale));
-    const int y = layout.bounds.top + static_cast<int>(std::lround((area.top + area.bottom) / 2 * layout.scale));
+    const float x = layout.width / 2 + ((area.left + area.right - layout.width) / 2) * pose.scaleX;
+    const float y = layout.height / 2 + ((area.top + area.bottom - layout.height) / 2) * pose.scaleY;
+    return {std::lround(x * layout.scale), std::lround(y * layout.scale)};
+}
+
+COLORREF SamplePreview(const Layout& layout, int slot, const PanelPose& pose = {}) {
+    const auto point = PreviewCenter(layout, slot, pose);
     HDC screen = GetDC(nullptr);
-    const COLORREF color = GetPixel(screen, x, y);
+    const COLORREF color = GetPixel(screen, layout.bounds.left + point.x, layout.bounds.top + point.y);
     ReleaseDC(nullptr, screen);
     return color;
 }
@@ -244,6 +249,38 @@ void TestKeyboard(HWND messageWindow) {
     emulateKeys = false;
 }
 
+void TestMotionCurves() {
+    bool panels = true;
+    for (const auto motion : {PanelMotion::Slide, PanelMotion::Linear, PanelMotion::Bouncy,
+                             PanelMotion::Rct, PanelMotion::Cinematic}) {
+        const auto shown = OpeningPose(motion, 1);
+        panels &= shown.scaleX == 1 && shown.scaleY == 1 && shown.offset == 0 && shown.opacity == 1;
+        const auto closing = ClosingPose(motion, shown, 0, false);
+        panels &= closing.scaleX == 1 && closing.scaleY == 1 && closing.opacity == 1;
+        for (int i = 0; i <= 100; ++i) {
+            const float t = i / 100.0f;
+            for (const auto& pose : {OpeningPose(motion, t), ClosingPose(motion, shown, t, true)}) {
+                panels &= pose.scaleX > 0 && pose.scaleX <= 1 &&
+                          pose.scaleY > 0 && pose.scaleY <= 1 &&
+                          pose.opacity >= 0 && pose.opacity <= 1 &&
+                          std::isfinite(pose.offset);
+            }
+        }
+    }
+    const auto line = OpeningPose(PanelMotion::Rct, 0.26f);
+    panels &= line.scaleY < 0.1f && line.scaleX > 0.8f &&
+              OpeningPose(PanelMotion::Bouncy, 0.25f).offset < 0 &&
+              ClosingPose(PanelMotion::Cinematic, {}, 0.5f, true).expansion > 0.8f;
+    Check(panels, "five panel styles reach steady state and stay within the drawing surface");
+    Check(NavigationAt(NavigationMotion::Linear, 0.25f) == 0.25f &&
+          NavigationAt(NavigationMotion::Smooth, 0.25f) < 0.25f &&
+          NavigationAt(NavigationMotion::Bouncy, 0.25f) > 1,
+          "linear, smooth and bouncy card curves differ");
+    Check(ParseAccent(L"#73a9F8") == 0x73A9F8 && ParseAccent(L"01FE20") == 0x01FE20 &&
+          ParseAccent(L"system") == 0xFFFFFFFF && ParseAccent(L"#01XYZ0") == 0xFFFFFFFF,
+          "preserve custom hex accents and accept Windows fallback");
+}
+
 ULONGLONG ThreadCpuTime(HANDLE thread) {
     FILETIME created{}, exited{}, kernel{}, user{};
     if (!GetThreadTimes(thread, &created, &exited, &kernel, &user)) {
@@ -363,6 +400,7 @@ double Millis(LARGE_INTEGER begin, LARGE_INTEGER end, LARGE_INTEGER frequency) {
 }
 
 int main() {
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
     const PerMonitorDpi dpi;
     const HRESULT com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     const HINSTANCE module = GetModuleHandleW(nullptr);
@@ -375,7 +413,6 @@ int main() {
         std::printf("FAIL class (%lu)\n", GetLastError());
         return 1;
     }
-    const HWND origin = GetForegroundWindow();
     constexpr COLORREF teal = RGB(13, 132, 119);
     constexpr COLORREF pink = RGB(175, 54, 106);
     const HWND first = MakeWindow(L"Studio - editable document", teal);
@@ -428,6 +465,7 @@ int main() {
         std::puts("SKIP Nimbus dock is absent");
     }
     TestKeyboard(overlayWindow);
+    TestMotionCurves();
     const auto primary = ChooseMonitor(MonitorChoice::Primary, first);
     Settings settings;
     settings.theme = ThemeChoice::Dark;
@@ -454,8 +492,10 @@ int main() {
         }
         QueryPerformanceCounter(&configured);
         overlay.SetPage(1, static_cast<int>(fixtures.size()));
+        const HWND foreground = GetForegroundWindow();
         SetWindowPos(overlayWindow, HWND_TOPMOST, 0, 0, 0, 0,
                      SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        Check(GetForegroundWindow() == foreground, "show overlay without changing foreground focus");
         ValidateRect(overlayWindow, nullptr);
         Check(overlay.Draw(1, -1, 4, 1), "present initial Direct2D frame");
         Pump();
@@ -482,7 +522,33 @@ int main() {
         Check(Near(firstSample, teal) && Near(secondSample, pink), "DWM updates visible source content without redraw");
         Check(!Near(SamplePreview(layout, 2), teal) &&
               affinityAvailable && !Near(SamplePreview(layout, 3), teal), "icon fallback for minimized and capture-protected source");
-        Check(GetForegroundWindow() == origin, "overlay leaves foreground focus unchanged");
+        bool framesAligned = true;
+        for (const auto style : {PanelMotion::Slide, PanelMotion::Linear, PanelMotion::Bouncy,
+                                 PanelMotion::Rct, PanelMotion::Cinematic}) {
+            overlay.EnableCardMotion(true);
+            overlay.SetPose(OpeningPose(style, 0.55f));
+            const bool drawn = overlay.Draw(1, 0, 4, NavigationAt(NavigationMotion::Bouncy, 0.55f), 0.7f);
+            const auto point = PreviewCenter(layout, 0, overlay.Pose());
+            framesAligned &= drawn && overlay.HitTest(point.x, point.y) == 0;
+        }
+        Check(framesAligned, "render all five panel styles with matching hit targets");
+        const PanelPose compact{0.65f, 0.70f};
+        overlay.SetPose(compact);
+        const bool compactDrawn = overlay.Draw(1, -1, 4, 1);
+        Pump();
+        Check(compactDrawn && Near(SamplePreview(layout, 0, compact), pink),
+              "move the live DWM preview with the animated card");
+        const POINT center{layout.bounds.left + layout.PixelWidth() / 2,
+                           layout.bounds.top + layout.PixelHeight() / 2};
+        Check(SetDismissalInputPassthrough(overlayWindow, true) && WindowFromPoint(center) != overlayWindow,
+              "pass mouse input through the dismissing panel");
+        const bool dismissalDrawn = overlay.Draw(1, -1, 4, 1);
+        Pump();
+        Check(dismissalDrawn && Near(SamplePreview(layout, 0, compact), pink),
+              "retain the live preview while mouse input passes through");
+        SetDismissalInputPassthrough(overlayWindow, false);
+        overlay.SetPose({});
+        overlay.EnableCardMotion(false);
         ShowWindow(overlayWindow, SW_HIDE);
         overlay.Clear();
 

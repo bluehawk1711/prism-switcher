@@ -2,7 +2,7 @@
 // @id              prism-switcher
 // @name            Prism Switcher
 // @description     A native, customizable Alt+Tab switcher
-// @version         0.3.1
+// @version         0.4.0
 // @author          Gourav
 // @include         explorer.exe
 // @architecture    amd64
@@ -18,8 +18,10 @@ Use Shift+Tab to reverse direction, the arrow keys to navigate, or click a
 card. Release Alt or press Enter to select. Escape cancels.
 
 The Settings tab controls the panel material, accent, preview mode, scale,
-monitor scope, grid, and animations. Prism respects Windows transparency,
-high contrast, and animation preferences.
+monitor scope, grid, and animations. Choose an accent preset or a custom
+hex color. Panel motion, card navigation, and hover effects have separate
+controls. Prism respects Windows transparency, high contrast, and animation
+preferences.
 
 Built for Windhawk 1.7.3 on Windows 10 x64. Keep one Alt+Tab replacement
 enabled. Nimbus Menu uses separate Start and dock controls.
@@ -34,9 +36,23 @@ enabled. Nimbus Menu uses separate Start and dock controls.
   - system: Follow Windows
   - dark: Dark
   - light: Light
+- accentPreset: automatic
+  $name: Accent preset
+  $description: Automatic follows Windows unless you enter a custom color below.
+  $options:
+  - automatic: Automatic or custom color
+  - system: Windows accent
+  - blue: Ocean Blue
+  - violet: Prism Violet
+  - teal: Lagoon Teal
+  - emerald: Emerald
+  - amber: Golden Amber
+  - coral: Coral
+  - pink: Rose Pink
+  - slate: Slate
 - accent: "system"
-  $name: Accent color
-  $description: Use system or enter a hexadecimal color such as "#7AB2FF".
+  $name: Custom accent color
+  $description: Used with the automatic preset. Enter a hexadecimal color such as "#7AB2FF".
 - material: acrylic
   $name: Panel material
   $options:
@@ -53,10 +69,46 @@ enabled. Nimbus Menu uses separate Start and dock controls.
   $description: Use DWM's cached preview if available. Some apps provide a blank image while minimized.
 - animations: true
   $name: Animations
-  $description: Apply brief opening and selection transitions. Respects Windows animation preferences.
+  $description: Enable panel, selection, and hover motion. Respects Windows animation preferences.
+- panelMotion: slide
+  $name: Panel motion style
+  $description: Choose how the panel opens and closes.
+  $options:
+  - slide: Slide
+  - linear: Linear
+  - bouncy: Bouncy
+  - rct: RCT (horizontal line reveal)
+  - cinematic: Cinematic
 - motionDuration: 125
-  $name: Transition duration (ms)
-  $description: 60 to 220.
+  $name: Panel motion duration (ms)
+  $description: 60 to 400. Dismissal takes less time.
+- closeMotion: true
+  $name: Animate panel dismissal
+  $description: Animate after selecting a window or pressing Escape.
+- expandSelection: false
+  $name: Expand selected preview
+  $description: Expand the selected card within Prism as the panel closes. Requires dismissal motion.
+- navigationMotion: smooth
+  $name: Card navigation style
+  $options:
+  - smooth: Smooth
+  - linear: Linear
+  - bouncy: Bouncy
+- navigationDuration: 125
+  $name: Card navigation duration (ms)
+  $description: 60 to 320.
+- hoverMotion: none
+  $name: Hover motion
+  $options:
+  - none: None
+  - lift: Lift
+  - enlarge: Enlarge
+  - liftEnlarge: Lift and enlarge
+- motionRate: smooth
+  $name: Motion frame rate
+  $options:
+  - smooth: Smooth (up to 60 fps)
+  - balanced: Balanced (up to 30 fps)
 - scale: 100
   $name: Interface scale (%)
   $description: 75 to 150, relative to the selected monitor's DPI.
@@ -104,6 +156,7 @@ enabled. Nimbus Menu uses separate Start and dock controls.
 #include <cmath>
 #include <cwctype>
 #include <deque>
+#include <initializer_list>
 #include <new>
 #include <string>
 #include <string_view>
@@ -133,10 +186,16 @@ constexpr ULONGLONG kRestoreBudget = 250;
 enum class MonitorChoice { Foreground, Cursor, Primary };
 enum class Direction { Next, Previous, Up, Down };
 enum class ThemeChoice { System, Dark, Light };
+enum class PanelMotion { Slide, Linear, Bouncy, Rct, Cinematic };
+enum class NavigationMotion { Smooth, Linear, Bouncy };
+enum class HoverMotion { None, Lift, Enlarge, LiftEnlarge };
 
 struct Settings {
     MonitorChoice monitor = MonitorChoice::Foreground;
     ThemeChoice theme = ThemeChoice::System;
+    PanelMotion panelMotion = PanelMotion::Slide;
+    NavigationMotion navigationMotion = NavigationMotion::Smooth;
+    HoverMotion hoverMotion = HoverMotion::None;
     DWORD accent = 0xFFFFFFFF;
     int scale = 100;
     int columns = 4;
@@ -145,10 +204,14 @@ struct Settings {
     int holdDelay = 150;
     int tintOpacity = 78;
     int motionDuration = 125;
+    int navigationDuration = 125;
+    UINT motionInterval = 16;
     bool acrylic = true;
     bool thumbnails = true;
     bool minimizedThumbnails = false;
     bool animations = true;
+    bool closeMotion = true;
+    bool expandSelection = false;
     bool monitorOnly = false;
     bool diagnostics = false;
 };
@@ -163,9 +226,24 @@ bool StringSettingEquals(PCWSTR key, std::wstring_view value) {
     return equal;
 }
 
-DWORD ReadAccentSetting() {
-    const PCWSTR setting = Wh_GetStringSetting(L"accent");
-    std::wstring_view value(setting ? setting : L"");
+template <typename Value>
+Value ReadChoice(PCWSTR key, Value fallback,
+                 std::initializer_list<std::pair<std::wstring_view, Value>> options) {
+    const PCWSTR setting = Wh_GetStringSetting(key);
+    if (!setting) {
+        return fallback;
+    }
+    for (const auto& [name, value] : options) {
+        if (name == setting) {
+            fallback = value;
+            break;
+        }
+    }
+    Wh_FreeStringSetting(setting);
+    return fallback;
+}
+
+DWORD ParseAccent(std::wstring_view value) {
     if (value.starts_with(L"#")) {
         value.remove_prefix(1);
     }
@@ -184,10 +262,25 @@ DWORD ReadAccentSetting() {
             }
         }
     }
+    return result;
+}
+
+DWORD ReadAccentSetting() {
+    constexpr DWORD automatic = 0x1000000;
+    const DWORD preset = ReadChoice<DWORD>(L"accentPreset", automatic, {
+        {L"system", 0xFFFFFFFF}, {L"blue", 0x4A90F5}, {L"violet", 0x9B78EB},
+        {L"teal", 0x22AFA7}, {L"emerald", 0x28A869}, {L"amber", 0xE1A22F},
+        {L"coral", 0xEF745F}, {L"pink", 0xE670A5}, {L"slate", 0x8196B8},
+    });
+    if (preset != automatic) {
+        return preset;
+    }
+    const PCWSTR setting = Wh_GetStringSetting(L"accent");
+    const DWORD accent = ParseAccent(setting ? setting : L"");
     if (setting) {
         Wh_FreeStringSetting(setting);
     }
-    return result;
+    return accent;
 }
 
 Settings ReadSettings() {
@@ -214,7 +307,22 @@ Settings ReadSettings() {
     settings.thumbnails = Wh_GetIntSetting(L"thumbnails") != 0;
     settings.minimizedThumbnails = Wh_GetIntSetting(L"minimizedThumbnails") != 0;
     settings.animations = Wh_GetIntSetting(L"animations") != 0;
-    settings.motionDuration = std::clamp(Wh_GetIntSetting(L"motionDuration"), 60, 220);
+    settings.panelMotion = ReadChoice(L"panelMotion", PanelMotion::Slide, {
+        {L"linear", PanelMotion::Linear}, {L"bouncy", PanelMotion::Bouncy},
+        {L"rct", PanelMotion::Rct}, {L"cinematic", PanelMotion::Cinematic},
+    });
+    settings.navigationMotion = ReadChoice(L"navigationMotion", NavigationMotion::Smooth, {
+        {L"linear", NavigationMotion::Linear}, {L"bouncy", NavigationMotion::Bouncy},
+    });
+    settings.hoverMotion = ReadChoice(L"hoverMotion", HoverMotion::None, {
+        {L"lift", HoverMotion::Lift}, {L"enlarge", HoverMotion::Enlarge},
+        {L"liftEnlarge", HoverMotion::LiftEnlarge},
+    });
+    settings.motionDuration = std::clamp(Wh_GetIntSetting(L"motionDuration"), 60, 400);
+    settings.navigationDuration = std::clamp(Wh_GetIntSetting(L"navigationDuration"), 60, 320);
+    settings.closeMotion = Wh_GetIntSetting(L"closeMotion") != 0;
+    settings.expandSelection = Wh_GetIntSetting(L"expandSelection") != 0;
+    settings.motionInterval = StringSettingEquals(L"motionRate", L"balanced") ? 33 : 16;
     settings.diagnostics = Wh_GetIntSetting(L"diagnostics") != 0;
     return settings;
 }
@@ -509,7 +617,7 @@ private:
             }
         }
         const auto result = CallNextHookEx(nullptr, code, mode, param);
-        if (callbacks_.fetch_sub(1) == 1) {
+        if (callbacks_.fetch_sub(1) == 1 && !route_.load()) {
             callbacks_.notify_all();
         }
         return result;
@@ -688,7 +796,7 @@ public:
                 End(kCommit);
                 break;
             case VK_ESCAPE:
-                End(kCancel);
+                End(kCancel, TRUE);
                 break;
             default:
                 End(kCancel);
@@ -715,9 +823,9 @@ private:
         return window && PostMessageW(window, message, session, value) != FALSE;
     }
 
-    void End(UINT command) {
+    void End(UINT command, LPARAM value = 0) {
         if (const auto session = runtime_.inputSession.exchange(0)) {
-            Post(command, session);
+            Post(command, session, value);
         }
     }
 
@@ -791,6 +899,102 @@ D2D1_COLOR_F Mix(D2D1_COLOR_F base, D2D1_COLOR_F tint, float amount) {
     return D2D1::ColorF(
         std::lerp(base.r, tint.r, amount), std::lerp(base.g, tint.g, amount),
         std::lerp(base.b, tint.b, amount), std::lerp(base.a, tint.a, amount));
+}
+
+float SmoothStep(float t) {
+    return t * t * (3 - 2 * t);
+}
+
+float EaseOut(float t) {
+    const float remaining = 1 - t;
+    return 1 - remaining * remaining * remaining;
+}
+
+float SpringStep(float t) {
+    return 1 - (1 - t) * std::exp(-5.7f * t) * std::cos(10 * t);
+}
+
+float NavigationAt(NavigationMotion motion, float t) {
+    switch (motion) {
+        case NavigationMotion::Linear: return t;
+        case NavigationMotion::Bouncy: return SpringStep(t);
+        case NavigationMotion::Smooth: return SmoothStep(t);
+    }
+    return t;
+}
+
+struct PanelPose {
+    float scaleX = 1;
+    float scaleY = 1;
+    float offset = 0;
+    float opacity = 1;
+    float expansion = 0;
+};
+
+PanelPose OpeningPose(PanelMotion motion, float t) {
+    switch (motion) {
+        case PanelMotion::Slide:
+            return {1, 1, 8 * (1 - EaseOut(t)), 1};
+        case PanelMotion::Linear:
+            return {std::lerp(0.89f, 1.0f, t), std::lerp(0.89f, 1.0f, t), 0, t};
+        case PanelMotion::Bouncy: {
+            const float spring = SpringStep(t);
+            const float scale = std::lerp(0.90f, 1.0f, std::min(spring, 1.0f));
+            return {scale, scale, 30 * (1 - spring), EaseOut(t)};
+        }
+        case PanelMotion::Rct: {
+            const float line = SmoothStep(std::min(1.0f, t * 3.2f));
+            const float expand = SmoothStep(std::clamp((t - 0.15f) / 0.85f, 0.0f, 1.0f));
+            return {std::lerp(0.28f, 1.0f, line), std::lerp(0.018f, 1.0f, expand), 0, expand};
+        }
+        case PanelMotion::Cinematic: {
+            const float depth = EaseOut(t);
+            const float drift = std::sin(t * 3.14159265f) * t * (1 - t) * 12;
+            return {std::lerp(0.84f, 1.0f, depth), std::lerp(0.91f, 1.0f, depth),
+                    14 * (1 - depth) - drift, EaseOut(std::min(1.0f, t * 1.35f))};
+        }
+    }
+    return {};
+}
+
+PanelPose ClosingPose(PanelMotion motion, PanelPose shown, float t, bool expandSelection) {
+    const PanelPose hidden = OpeningPose(motion, 0);
+    const float progress = expandSelection ? std::clamp((t - 0.35f) / 0.65f, 0.0f, 1.0f) : t;
+    float x = EaseOut(progress);
+    float y = x;
+    if (motion == PanelMotion::Linear) {
+        x = y = progress;
+    } else if (motion == PanelMotion::Rct) {
+        x = SmoothStep(std::clamp((progress - 0.64f) / 0.36f, 0.0f, 1.0f));
+        y = SmoothStep(std::min(1.0f, progress / 0.8f));
+    } else if (motion == PanelMotion::Cinematic) {
+        x = y = progress * progress;
+    }
+    return {std::lerp(shown.scaleX, hidden.scaleX, x),
+            std::lerp(shown.scaleY, motion == PanelMotion::Slide ? 0.96f : hidden.scaleY, y),
+            std::lerp(shown.offset, hidden.offset, y),
+            shown.opacity * (1 - SmoothStep(progress)),
+            expandSelection ? EaseOut(t) : 0};
+}
+
+D2D1_RECT_F TransformBox(const D2D1_RECT_F& box, const D2D1_MATRIX_3X2_F& matrix) {
+    return {box.left * matrix._11 + matrix._31, box.top * matrix._22 + matrix._32,
+            box.right * matrix._11 + matrix._31, box.bottom * matrix._22 + matrix._32};
+}
+
+bool SetDismissalInputPassthrough(HWND window, bool enabled) {
+    constexpr LONG_PTR styles = WS_EX_LAYERED | WS_EX_TRANSPARENT;
+    const auto previous = GetWindowLongPtrW(window, GWL_EXSTYLE);
+    if (!enabled) {
+        SetWindowLongPtrW(window, GWL_EXSTYLE, previous & ~styles);
+        return true;
+    }
+    SetWindowLongPtrW(window, GWL_EXSTYLE, previous | styles);
+    if (SetLayeredWindowAttributes(window, 0, 255, LWA_ALPHA)) {
+        return true;
+    }
+    SetWindowLongPtrW(window, GWL_EXSTYLE, previous);
+    return false;
 }
 
 struct Palette {
@@ -978,7 +1182,9 @@ public:
     LiveThumbnail() = default;
     LiveThumbnail(const LiveThumbnail&) = delete;
     LiveThumbnail& operator=(const LiveThumbnail&) = delete;
-    LiveThumbnail(LiveThumbnail&& other) noexcept : handle_(std::exchange(other.handle_, nullptr)) {}
+    LiveThumbnail(LiveThumbnail&& other) noexcept
+        : handle_(std::exchange(other.handle_, nullptr)), fitted_(other.fitted_),
+          pixels_(other.pixels_), opacity_(other.opacity_) {}
 
     ~LiveThumbnail() { Reset(); }
 
@@ -990,7 +1196,7 @@ public:
         }
     }
 
-    void Attach(HWND destination, HWND source, RECT area, bool minimizedAllowed) {
+    void Attach(HWND destination, HWND source, const D2D1_RECT_F& area, bool minimizedAllowed) {
         DWORD affinity = WDA_NONE;
         const bool minimized = IsIconic(source) != FALSE;
         if ((minimized && !minimizedAllowed) ||
@@ -1005,8 +1211,7 @@ public:
         }
 
         DWM_THUMBNAIL_PROPERTIES properties{};
-        properties.dwFlags = DWM_TNP_RECTDESTINATION | DWM_TNP_VISIBLE;
-        properties.fVisible = TRUE;
+        properties.dwFlags = DWM_TNP_VISIBLE;
 
         // A maximized window can have an invisible resize frame outside the monitor.
         RECT frame{}, visible{};
@@ -1019,26 +1224,57 @@ public:
                                    visible.right - frame.left, visible.bottom - frame.top};
             size = {visible.right - visible.left, visible.bottom - visible.top};
         }
-        const int width = area.right - area.left;
-        const int height = area.bottom - area.top;
+        const float width = area.right - area.left;
+        const float height = area.bottom - area.top;
         if (width <= 0 || height <= 0) {
             Reset();
             return;
         }
-        const double scale = std::min(static_cast<double>(width) / size.cx,
-                                      static_cast<double>(height) / size.cy);
-        const LONG w = std::clamp(std::lround(size.cx * scale), 1L, static_cast<LONG>(width));
-        const LONG h = std::clamp(std::lround(size.cy * scale), 1L, static_cast<LONG>(height));
-        const LONG x = area.left + (width - w) / 2;
-        const LONG y = area.top + (height - h) / 2;
-        properties.rcDestination = {x, y, x + w, y + h};
+        const float scale = std::min(width / size.cx, height / size.cy);
+        const float w = size.cx * scale;
+        const float h = size.cy * scale;
+        const float x = area.left + (width - w) / 2;
+        const float y = area.top + (height - h) / 2;
+        fitted_ = D2D1::RectF(x, y, x + w, y + h);
+        pixels_ = {};
+        opacity_ = 0;
         if (FAILED(DwmUpdateThumbnailProperties(handle_, &properties))) {
+            Reset();
+        }
+    }
+
+    void Present(const D2D1_MATRIX_3X2_F& transform, float alpha) {
+        if (!handle_) {
+            return;
+        }
+        const auto bounds = TransformBox(fitted_, transform);
+        const RECT pixels{std::lround(bounds.left), std::lround(bounds.top),
+                          std::lround(bounds.right), std::lround(bounds.bottom)};
+        const BYTE opacity = IsRectEmpty(&pixels) ? 0 : static_cast<BYTE>(std::lround(alpha * 255));
+        if (EqualRect(&pixels, &pixels_) && opacity == opacity_) {
+            return;
+        }
+        DWM_THUMBNAIL_PROPERTIES properties{};
+        properties.dwFlags = DWM_TNP_VISIBLE | DWM_TNP_OPACITY;
+        if (opacity) {
+            properties.dwFlags |= DWM_TNP_RECTDESTINATION;
+            properties.rcDestination = pixels;
+        }
+        properties.fVisible = opacity != 0;
+        properties.opacity = opacity;
+        if (SUCCEEDED(DwmUpdateThumbnailProperties(handle_, &properties))) {
+            pixels_ = pixels;
+            opacity_ = opacity;
+        } else {
             Reset();
         }
     }
 
 private:
     HTHUMBNAIL handle_ = nullptr;
+    D2D1_RECT_F fitted_{};
+    RECT pixels_{};
+    BYTE opacity_ = 0;
 };
 
 struct Tile {
@@ -1050,6 +1286,8 @@ struct Tile {
     bool previewAttempted = false;
     float emphasis = 0;
     float startEmphasis = 0;
+    float hoverAmount = 0;
+    float startHover = 0;
 };
 
 class Overlay {
@@ -1092,6 +1330,7 @@ public:
         layout_ = Layout::Measure(work, dpi_ / 96.0f * settings.scale / 100.0f, total, settings);
         palette_ = Palette::Read(settings);
         minimizedThumbnails_ = settings.minimizedThumbnails;
+        hoverMotion_ = settings.hoverMotion;
         const auto bounds = layout_.bounds;
         RECT current{};
         GetWindowRect(window_, &current);
@@ -1101,24 +1340,44 @@ public:
             return false;
         }
         ApplyBackdrop(settings);
-        const int radius = static_cast<int>(std::lround(layout_.radius * layout_.scale));
-        const SIZE size{layout_.PixelWidth(), layout_.PixelHeight()};
-        if (radius != appliedRadius_ || size.cx != regionSize_.cx || size.cy != regionSize_.cy) {
-            HRGN region = radius ? CreateRoundRectRgn(0, 0, size.cx + 1, size.cy + 1, radius * 2, radius * 2)
-                                 : nullptr;
-            if ((!radius || region) && SetWindowRgn(window_, region, FALSE)) {
-                appliedRadius_ = radius;
-                regionSize_ = size;
-            } else if (region) {
-                DeleteObject(region);
-            }
-        }
+        SetPose({});
         return true;
     }
 
     const Layout& Grid() const { return layout_; }
+    const PanelPose& Pose() const { return pose_; }
     int PageStart() const { return tiles_.empty() ? -1 : tiles_.front().index; }
     bool HighContrast() const { return palette_.highContrast; }
+    void EnableCardMotion(bool enabled) { moveCards_ = enabled; }
+
+    void SetPose(const PanelPose& pose) {
+        pose_ = pose;
+        const auto transform = PanelTransform();
+        const auto bounds = TransformBox(D2D1::RectF(0, 0, layout_.width, layout_.height), transform);
+        const RECT shape{static_cast<LONG>(std::floor(bounds.left)), static_cast<LONG>(std::floor(bounds.top)),
+                         static_cast<LONG>(std::ceil(bounds.right)), static_cast<LONG>(std::ceil(bounds.bottom))};
+        const SIZE corners{std::lround(2 * layout_.radius * transform._11),
+                           std::lround(2 * layout_.radius * transform._22)};
+        if (EqualRect(&shape, &regionBounds_) && corners.cx == regionCorners_.cx &&
+            corners.cy == regionCorners_.cy) {
+            return;
+        }
+        const bool rounded = corners.cx > 1 && corners.cy > 1;
+        const bool clip = rounded || pose.scaleX != 1 || pose.scaleY != 1;
+        HRGN region = nullptr;
+        if (rounded) {
+            region = CreateRoundRectRgn(shape.left, shape.top, shape.right + 1, shape.bottom + 1,
+                                        corners.cx, corners.cy);
+        } else if (clip) {
+            region = CreateRectRgn(shape.left, shape.top, shape.right, shape.bottom);
+        }
+        if ((!clip || region) && SetWindowRgn(window_, region, FALSE)) {
+            regionBounds_ = shape;
+            regionCorners_ = corners;
+        } else if (region) {
+            DeleteObject(region);
+        }
+    }
 
     void SetPage(int selected, int total) {
         tiles_.clear();
@@ -1141,6 +1400,12 @@ public:
             if (tile.index == selected) {
                 PreparePreview(tile, static_cast<int>(slot), windows[selected]);
             }
+        }
+    }
+
+    void PrimeHover() {
+        for (auto& tile : tiles_) {
+            tile.startHover = tile.hoverAmount;
         }
     }
 
@@ -1172,12 +1437,15 @@ public:
     }
 
     int HitTest(int x, int y) const {
-        const float left = x / layout_.scale;
-        const float top = y / layout_.scale;
+        const auto panel = PanelTransform();
         for (size_t slot = 0; slot < tiles_.size(); ++slot) {
-            const auto rect = layout_.Card(static_cast<int>(slot));
-            if (left >= rect.left && left < rect.right && top >= rect.top && top < rect.bottom) {
-                return tiles_[slot].index;
+            const auto& tile = tiles_[slot];
+            const auto card = layout_.Card(static_cast<int>(slot));
+            for (const auto& transform : {panel, CardTransform(card, tile, false) * panel}) {
+                const auto rect = TransformBox(card, transform);
+                if (x >= rect.left && x < rect.right && y >= rect.top && y < rect.bottom) {
+                    return tile.index;
+                }
             }
         }
         return -1;
@@ -1216,16 +1484,15 @@ public:
         window_ = nullptr;
     }
 
-    bool Draw(int selected, int hover, int total, float emphasis) {
+    bool Draw(int selected, int hover, int total, float emphasis, float hoverProgress = 1) {
         for (int attempt = 0; attempt < 2; ++attempt) {
             if (!EnsureTarget()) {
                 ResetTarget();
                 continue;
             }
             target_->BeginDraw();
-            target_->SetTransform(D2D1::Matrix3x2F::Scale(layout_.scale, layout_.scale));
             target_->Clear(canvas_);
-            DrawPanel(selected, hover, total, emphasis);
+            DrawPanel(selected, hover, total, emphasis, hoverProgress);
             if (SUCCEEDED(target_->EndDraw())) {
                 return true;
             }
@@ -1237,18 +1504,46 @@ public:
 private:
     enum class Backdrop { None, System, Accent };
 
+    D2D1::Matrix3x2F PanelTransform() const {
+        const float x = layout_.width * (1 - pose_.scaleX) * layout_.scale / 2;
+        const float y = layout_.height * (1 - pose_.scaleY) * layout_.scale / 2;
+        return D2D1::Matrix3x2F::Scale(layout_.scale * pose_.scaleX, layout_.scale * pose_.scaleY) *
+               D2D1::Matrix3x2F::Translation(x, y);
+    }
+
+    D2D1::Matrix3x2F CardTransform(const D2D1_RECT_F& card, const Tile& tile, bool active) const {
+        const float centerX = (card.left + card.right) / 2;
+        const float centerY = (card.top + card.bottom) / 2;
+        const float emphasis = moveCards_ ? std::clamp(tile.emphasis, -0.2f, 1.25f) : 0;
+        const float hover = moveCards_ ? tile.hoverAmount : 0;
+        float x = 0;
+        float y = -3.5f * emphasis;
+        float scale = 1 + 0.012f * emphasis;
+        if (hoverMotion_ == HoverMotion::Lift || hoverMotion_ == HoverMotion::LiftEnlarge) {
+            y -= 4 * hover;
+        }
+        if (hoverMotion_ == HoverMotion::Enlarge || hoverMotion_ == HoverMotion::LiftEnlarge) {
+            scale += 0.035f * hover;
+        }
+        if (active && pose_.expansion > 0) {
+            const float limit = std::min({1.55f, (layout_.width - 2 * Layout::padding) / layout_.cardWidth,
+                                         (layout_.height - 54) / layout_.cardHeight});
+            scale = std::lerp(scale, std::max(1.0f, limit), pose_.expansion);
+            x = (layout_.width / 2 - centerX) * pose_.expansion;
+            y = std::lerp(y, layout_.height / 2 - centerY, pose_.expansion);
+        }
+        return D2D1::Matrix3x2F::Scale(scale, scale, D2D1::Point2F(centerX, centerY)) *
+               D2D1::Matrix3x2F::Translation(x, y);
+    }
+
     void PreparePreview(Tile& tile, int slot, const WindowId& id) {
         if (!layout_.previews || tile.previewAttempted || !id.Exists() || !IsTaskSurface(id.hwnd)) {
             return;
         }
         tile.previewAttempted = true;
         const auto area = layout_.Preview(slot);
-        const float scale = layout_.scale;
-        const RECT pixels{static_cast<LONG>(std::ceil((area.left + 3) * scale)),
-                          static_cast<LONG>(std::ceil((area.top + 3) * scale)),
-                          static_cast<LONG>(std::floor((area.right - 3) * scale)),
-                          static_cast<LONG>(std::floor((area.bottom - 3) * scale))};
-        tile.preview.Attach(window_, id.hwnd, pixels, minimizedThumbnails_);
+        const auto inset = D2D1::RectF(area.left + 3, area.top + 3, area.right - 3, area.bottom - 3);
+        tile.preview.Attach(window_, id.hwnd, inset, minimizedThumbnails_);
     }
 
     void ApplyBackdrop(const Settings& settings) {
@@ -1453,7 +1748,7 @@ private:
 
     void DrawIcon(const Tile& tile, D2D1_RECT_F rect) {
         if (tile.icon) {
-            target_->DrawBitmap(tile.icon.Get(), rect);
+            target_->DrawBitmap(tile.icon.Get(), rect, brush_->GetOpacity());
             return;
         }
         const float inset = (rect.right - rect.left) * 0.18f;
@@ -1467,7 +1762,10 @@ private:
                           D2D1::Point2F(rect.right, rect.top + 3), brush_.Get(), 1.0f);
     }
 
-    void DrawPanel(int selected, int hover, int total, float emphasis) {
+    void DrawPanel(int selected, int hover, int total, float emphasis, float hoverProgress) {
+        const auto panel = PanelTransform();
+        target_->SetTransform(panel);
+        brush_->SetOpacity(pose_.opacity);
         const float width = layout_.width;
         const float height = layout_.height;
         constexpr float pad = Layout::padding;
@@ -1481,13 +1779,24 @@ private:
              D2D1::RectF(pad + 1, 7, width - 70, 43), palette_.text);
         Text(position, count_.Get(), D2D1::RectF(width - 67, 7, width - pad, 43), palette_.muted);
 
-        for (size_t slot = 0; slot < tiles_.size(); ++slot) {
+        const auto drawCard = [&](size_t slot) {
             Tile& tile = tiles_[slot];
             const auto rect = layout_.Card(static_cast<int>(slot));
             const bool active = tile.index == selected;
             tile.emphasis = std::lerp(tile.startEmphasis, active ? 1.0f : 0.0f, emphasis);
-            const float highlight = std::max(active ? 0.38f : 0.0f, tile.emphasis);
-            const auto fill = tile.index == hover ? Mix(palette_.card, palette_.text, 0.07f) : palette_.card;
+            const bool hovered = tile.index == hover && !active;
+            tile.hoverAmount = std::lerp(tile.startHover, hovered ? 1.0f : 0.0f, hoverProgress);
+            const float highlight = std::clamp(tile.emphasis, active ? 0.38f : 0.0f, 1.0f);
+            const float opacity = active ? pose_.opacity :
+                pose_.opacity * (1 - std::min(1.0f, pose_.expansion * 1.3f));
+            const auto card = CardTransform(rect, tile, active) * panel;
+            tile.preview.Present(card, opacity);
+            if (opacity == 0) {
+                return;
+            }
+            target_->SetTransform(card);
+            brush_->SetOpacity(opacity);
+            const auto fill = Mix(palette_.card, palette_.text, 0.07f * tile.hoverAmount);
             Fill(rect, 11, Mix(fill, palette_.accent, 0.14f * highlight));
             Border(rect, 11, Mix(palette_.line, palette_.accent, highlight),
                    std::lerp(0.8f, palette_.highContrast ? 2.5f : 1.8f, highlight));
@@ -1509,7 +1818,17 @@ private:
                 Text(tile.title, label_.Get(), D2D1::RectF(rect.left + 20 + 2 * iconSize, cyLabel - 15,
                      rect.right - 10, cyLabel + 15), tile.closed ? palette_.muted : palette_.text);
             }
+        };
+        for (size_t slot = 0; slot < tiles_.size(); ++slot) {
+            if (!pose_.expansion || tiles_[slot].index != selected) {
+                drawCard(slot);
+            }
         }
+        if (pose_.expansion && selectedTile != tiles_.end()) {
+            drawCard(static_cast<size_t>(selectedTile - tiles_.begin()));
+        }
+        target_->SetTransform(panel);
+        brush_->SetOpacity(pose_.opacity);
 
         const int pages = (total + layout_.Capacity() - 1) / layout_.Capacity();
         const bool showPage = pages > 1 && width >= 340;
@@ -1530,11 +1849,14 @@ private:
     HWND window_ = nullptr;
     UINT dpi_ = 96;
     Layout layout_;
+    PanelPose pose_;
     Palette palette_{};
     D2D1_COLOR_F canvas_{};
-    SIZE regionSize_{};
-    int appliedRadius_ = 0;
+    RECT regionBounds_{};
+    SIZE regionCorners_{};
     Backdrop backdrop_ = Backdrop::None;
+    HoverMotion hoverMotion_ = HoverMotion::None;
+    bool moveCards_ = false;
     bool minimizedThumbnails_ = false;
     std::vector<Tile> tiles_;
     size_t loaded_ = 0;
@@ -1567,6 +1889,14 @@ struct Restore {
     DWORD keyEpoch = 0;
     ULONGLONG deadline = 0;
     bool legacyTried = false;
+};
+
+struct Dismissal {
+    ULONGLONG started = 0;
+    PanelPose from;
+    int selected = 0;
+    int total = 0;
+    bool expand = false;
 };
 
 class Switcher {
@@ -1768,7 +2098,7 @@ private:
                 return 0;
             case kCancel:
                 if (session_.id == wParam) {
-                    EndSession();
+                    EndSession(false, lParam != 0);
                 }
                 return 0;
             case kSettingsChanged:
@@ -1794,17 +2124,21 @@ private:
                     StepMotion();
                 }
                 return 0;
-            case WM_PAINT:
+            case WM_PAINT: {
                 ValidateRect(hwnd, nullptr);
                 if (visible_) {
                     if (!overlay_.Draw(session_.selected, hover_, static_cast<int>(session_.windows.size()),
-                                       selectionEmphasis_)) {
+                                       selectionEmphasis_, hoverProgress_)) {
                         FailOpen();
                     } else {
                         QueueDetails();
                     }
+                } else if (dismissal_.started &&
+                           !overlay_.Draw(dismissal_.selected, -1, dismissal_.total, 1)) {
+                    FinishDismissal();
                 }
                 return 0;
+            }
             case WM_ERASEBKGND:
                 return 1;
             case WM_MOUSEMOVE:
@@ -1845,7 +2179,7 @@ private:
                 EndSession();
                 return 0;
             case WM_DPICHANGED:
-                if (visible_) {
+                if (visible_ || dismissal_.started) {
                     EndSession();
                 }
                 return 0;
@@ -2042,17 +2376,18 @@ private:
         BOOL systemAnimations = TRUE;
         SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &systemAnimations, 0);
         animate_ = settings_.animations && systemAnimations && !overlay_.HighContrast();
+        overlay_.EnableCardMotion(animate_);
         const auto& grid = overlay_.Grid();
-        openOffset_ = animate_ ? static_cast<int>(std::lround(8 * grid.scale)) : 0;
+        overlay_.SetPose(animate_ ? OpeningPose(settings_.panelMotion, 0) : PanelPose{});
         openTime_ = animate_ ? GetTickCount64() : 0;
-        y_ = grid.bounds.top + openOffset_;
+        y_ = grid.bounds.top + static_cast<int>(std::lround(overlay_.Pose().offset * grid.scale));
         visible_ = true;
         if (!SetWindowPos(window_, HWND_TOPMOST, grid.bounds.left, y_, 0, 0,
                           SWP_SHOWWINDOW | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER)) {
             FailOpen();
             return;
         }
-        if (animate_ && !SetTimer(window_, kMotionTimer, 15, nullptr)) {
+        if (animate_ && !StartMotionTimer()) {
             FinishMotion();
         }
         overlay_.PrimeSelection(session_.windows, session_.selected);
@@ -2077,32 +2412,90 @@ private:
         KillTimer(window_, kMotionTimer);
         openTime_ = 0;
         selectionTime_ = 0;
+        hoverTime_ = 0;
         selectionEmphasis_ = 1;
-        PositionFrame(overlay_.Grid().bounds.top);
+        hoverProgress_ = 1;
+        ApplyPose({});
+    }
+
+    bool StartMotionTimer() {
+        return SetTimer(window_, kMotionTimer, settings_.motionInterval, nullptr) != 0;
+    }
+
+    void ApplyPose(const PanelPose& pose) {
+        overlay_.SetPose(pose);
+        const auto& grid = overlay_.Grid();
+        PositionFrame(grid.bounds.top + static_cast<int>(std::lround(pose.offset * grid.scale)));
+    }
+
+    bool BeginDismissal(bool expand) {
+        if (!animate_ || !settings_.closeMotion || !SetDismissalInputPassthrough(window_, true)) {
+            return false;
+        }
+        if (!StartMotionTimer()) {
+            SetDismissalInputPassthrough(window_, false);
+            return false;
+        }
+        dismissal_ = {GetTickCount64(), overlay_.Pose(), session_.selected,
+                      static_cast<int>(session_.windows.size()), expand};
+        InvalidateRect(window_, nullptr, FALSE);
+        return true;
+    }
+
+    void FinishDismissal() {
+        if (dismissal_.started) {
+            dismissal_ = {};
+            KillTimer(window_, kMotionTimer);
+            ShowWindow(window_, SW_HIDE);
+            SetDismissalInputPassthrough(window_, false);
+            overlay_.Clear();
+        }
     }
 
     void StepMotion() {
         const ULONGLONG now = GetTickCount64();
-        const auto progress = [&](ULONGLONG start) {
-            const float remaining = 1 - std::min(1.0f, (now - start) / static_cast<float>(settings_.motionDuration));
-            return 1 - remaining * remaining * remaining;
+        const auto progress = [&](ULONGLONG start, int duration) {
+            return std::min(1.0f, (now - start) / static_cast<float>(duration));
         };
+        if (dismissal_.started) {
+            const int duration = std::clamp(settings_.motionDuration * (dismissal_.expand ? 9 : 7) / 10,
+                                            60, 240);
+            const float t = progress(dismissal_.started, duration);
+            if (t >= 1) {
+                FinishDismissal();
+            } else {
+                ApplyPose(ClosingPose(settings_.panelMotion, dismissal_.from, t, dismissal_.expand));
+                InvalidateRect(window_, nullptr, FALSE);
+            }
+            return;
+        }
+        bool repaint = selectionTime_ || hoverTime_;
         if (openTime_) {
-            const float eased = progress(openTime_);
-            PositionFrame(overlay_.Grid().bounds.top +
-                          static_cast<int>(std::lround(openOffset_ * (1 - eased))));
-            if (eased >= 1) {
+            const float t = progress(openTime_, settings_.motionDuration);
+            ApplyPose(OpeningPose(settings_.panelMotion, t));
+            repaint |= settings_.panelMotion != PanelMotion::Slide;
+            if (t >= 1) {
                 openTime_ = 0;
             }
         }
         if (selectionTime_) {
-            selectionEmphasis_ = progress(selectionTime_);
-            if (selectionEmphasis_ >= 1) {
+            const float t = progress(selectionTime_, settings_.navigationDuration);
+            selectionEmphasis_ = NavigationAt(settings_.navigationMotion, t);
+            if (t >= 1) {
                 selectionTime_ = 0;
             }
+        }
+        if (hoverTime_) {
+            const float t = progress(hoverTime_, 115);
+            hoverProgress_ = EaseOut(t);
+            if (t >= 1) {
+                hoverTime_ = 0;
+            }
+        }
+        if (repaint) {
             InvalidateRect(window_, nullptr, FALSE);
         }
-        if (!openTime_ && !selectionTime_) {
+        if (!openTime_ && !selectionTime_ && !hoverTime_) {
             KillTimer(window_, kMotionTimer);
         }
     }
@@ -2122,6 +2515,14 @@ private:
             TrackMouseEvent(&tracking);
         }
         hover_ = index;
+        if (animate_ && settings_.hoverMotion != HoverMotion::None) {
+            overlay_.PrimeHover();
+            hoverTime_ = GetTickCount64();
+            hoverProgress_ = 0;
+            if (!StartMotionTimer()) {
+                FinishMotion();
+            }
+        }
         InvalidateRect(window_, nullptr, FALSE);
     }
 
@@ -2152,12 +2553,14 @@ private:
                         overlay_.SetPage(next, count);
                         hover_ = -1;
                         pressedTile_ = -1;
+                        hoverTime_ = 0;
+                        hoverProgress_ = 1;
                     }
                     overlay_.PrimeSelection(session_.windows, next);
                     if (animate_) {
                         selectionTime_ = GetTickCount64();
                         selectionEmphasis_ = 0;
-                        if (!openTime_ && !SetTimer(window_, kMotionTimer, 15, nullptr)) {
+                        if (!StartMotionTimer()) {
                             FinishMotion();
                         }
                     }
@@ -2168,8 +2571,9 @@ private:
         }
     }
 
-    void EndSession(bool keepFocus = false) {
+    void EndSession(bool keepFocus = false, bool animateDismissal = false) {
         if (!session_.id) {
+            FinishDismissal();
             return;
         }
         UINT_PTR expected = session_.id;
@@ -2180,16 +2584,24 @@ private:
         KillTimer(window_, kMotionTimer);
         openTime_ = 0;
         selectionTime_ = 0;
+        hoverTime_ = 0;
         selectionEmphasis_ = 1;
+        hoverProgress_ = 1;
         detailsScheduled_ = false;
+        const bool dismiss = visible_ && animateDismissal &&
+                             BeginDismissal(keepFocus && settings_.expandSelection);
         if (visible_) {
             visible_ = false;
-            ShowWindow(window_, SW_HIDE);
+            if (!dismiss) {
+                ShowWindow(window_, SW_HIDE);
+            }
         }
         hover_ = -1;
         pressedTile_ = -1;
         wheelDelta_ = 0;
-        overlay_.Clear();
+        if (!dismiss) {
+            overlay_.Clear();
+        }
         session_ = {};
         if (!keepFocus) {
             ReleaseFocus();
@@ -2201,7 +2613,7 @@ private:
         const HWND origin = GetForegroundWindow();
         const bool switching = OriginStillFocused() && chosen.hwnd != session_.originTask &&
                                chosen.Exists() && IsTaskSurface(chosen.hwnd);
-        EndSession(switching);
+        EndSession(switching, true);
         if (!switching) {
             return;
         }
@@ -2275,6 +2687,7 @@ private:
     WindowCatalog catalog_;
     Session session_;
     Restore restore_;
+    Dismissal dismissal_;
     Overlay overlay_;
     ShellHotkeys shellHotkeys_;
     HWND window_ = nullptr;
@@ -2290,11 +2703,12 @@ private:
     bool visible_ = false;
     bool detailsScheduled_ = false;
     bool animate_ = false;
-    int openOffset_ = 0;
     int y_ = 0;
     ULONGLONG openTime_ = 0;
     ULONGLONG selectionTime_ = 0;
+    ULONGLONG hoverTime_ = 0;
     float selectionEmphasis_ = 1;
+    float hoverProgress_ = 1;
     int hover_ = -1;
     int pressedTile_ = -1;
     int wheelDelta_ = 0;

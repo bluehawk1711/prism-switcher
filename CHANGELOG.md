@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.4.0
+
+- Added Linear, Bouncy, RCT and Cinematic panel motion alongside Slide. Choose separate Smooth, Linear or Bouncy card navigation, hover lift and enlargement, and a frame rate.
+- Added animated dismissal and optional expansion of the selected preview. Window activation proceeds while the panel dismisses.
+- Added eight accent presets and kept custom hex colors and the Windows accent.
+
 ## 0.3.1
 
 - Handle Alt+Tab and Alt+Shift+Tab from elevated windows such as the Windhawk 1.7.3 editor. Prism can start from Explorer's existing system hotkey when its keyboard hook cannot see the Tab press.

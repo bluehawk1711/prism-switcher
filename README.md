@@ -17,6 +17,18 @@ Create a new local mod in Windhawk and replace the editor contents with [prism-s
 
 Use the mod's **Settings** tab to change the theme, accent, acrylic tint, panel scale, corner radius, grid, hold delay, animation timing, and display scope. Disabling live previews enables a compact icon-and-title layout. Minimized windows use icons by default. Enable cached minimized previews if your applications supply usable DWM images.
 
+## Motion and color
+
+| Setting | Choices |
+| --- | --- |
+| Panel motion style | Slide, Linear, Bouncy, RCT with a horizontal line reveal, or Cinematic. |
+| Card navigation style | Smooth, Linear, or Bouncy. |
+| Hover motion | None, Lift, Enlarge, or Lift and enlarge. |
+| Motion frame rate | Smooth at about 60 fps or Balanced at about 30 fps. |
+| Accent preset | Windows accent, Ocean Blue, Prism Violet, Lagoon Teal, Emerald, Golden Amber, Coral, Rose Pink, or Slate. The Automatic option accepts a custom hex color. |
+
+Panel and card navigation durations are independent. **Expand selected preview** enlarges the card within Prism during dismissal. Prism begins activating the selected app as soon as you confirm, and a quick Alt+Tab still skips the panel. Turning off **Animations** disables motion. Windows reduced motion and high contrast settings also disable motion.
+
 The panel switches to solid colors when Windows transparency is disabled, energy saver is active, or high contrast is enabled. Windows 11 build 22621 and newer can use the system acrylic backdrop. Windows 10 uses the compatibility acrylic policy when supported.
 
 Disable the mod in Windhawk to return to Windows Alt+Tab. Enable Windhawk logging and Prism's **Diagnostic timing** setting to capture startup, session and activation messages.
