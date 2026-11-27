@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.4.1
+
+- Fixed the panel staying on screen when animated dismissal is enabled. The timer now finishes the animation after selecting a window or pressing Escape.
+
 ## 0.4.0
 
 - Added Linear, Bouncy, RCT and Cinematic panel motion alongside Slide. Choose separate Smooth, Linear or Bouncy card navigation, hover lift and enlargement, and a frame rate.

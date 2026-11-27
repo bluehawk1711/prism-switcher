@@ -1,6 +1,7 @@
 #include <windows.h>
 #include <array>
 #include <atomic>
+#include <string_view>
 
 namespace {
 
@@ -33,13 +34,36 @@ BOOL WINAPI FixtureSetForegroundWindow(HWND window) {
     return ::SetForegroundWindow(window);
 }
 
+int FixtureIntSetting(std::wstring_view name) {
+    if (name == L"animations" || name == L"closeMotion") {
+        return 1;
+    }
+    return name == L"motionDuration" ? 400 : 0;
+}
+
+BOOL WINAPI FixtureSystemParametersInfo(UINT action, UINT parameter, PVOID data, UINT flags) {
+    if (action == SPI_GETCLIENTAREAANIMATION) {
+        *static_cast<BOOL*>(data) = TRUE;
+        return TRUE;
+    }
+    if (action == SPI_GETHIGHCONTRAST) {
+        static_cast<HIGHCONTRASTW*>(data)->dwFlags = 0;
+        return TRUE;
+    }
+    return ::SystemParametersInfoW(action, parameter, data, flags);
+}
+
 }  // namespace
 
 #define GetAsyncKeyState FixtureKeyState
 #define GetShellWindow FixtureShellWindow
 #define GetForegroundWindow FixtureGetForegroundWindow
 #define SetForegroundWindow FixtureSetForegroundWindow
+#define Wh_GetIntSetting FixtureIntSetting
+#define SystemParametersInfoW FixtureSystemParametersInfo
 #include "../prism-switcher.wh.cpp"
+#undef SystemParametersInfoW
+#undef Wh_GetIntSetting
 #undef SetForegroundWindow
 #undef GetForegroundWindow
 #undef GetShellWindow
@@ -320,11 +344,21 @@ void TestShellSession(HWND overlay, HWND first, HWND second) {
           }),
           "commit a shell hotkey tap after Alt was released without showing the panel");
 
-    fixtureForeground.store(first);
-    testKeyDown[VK_MENU].store(true);
-    Check(sendHotkey(first) && WaitUntil([&] {
-              return FixtureGetForegroundWindow() == proxy && runtime.inputSession.load() != 0;
-          }), "borrow keyboard focus for a held shell hotkey");
+    const auto showHeldPanel = [&] {
+        fixtureForeground.store(first);
+        testKeyDown[VK_MENU].store(true);
+        return sendHotkey(first) && WaitUntil([&] {
+            return FixtureGetForegroundWindow() == proxy && runtime.inputSession.load() != 0 &&
+                   IsWindowVisible(overlay);
+        });
+    };
+    const auto checkDismissal = [&](const char* label) {
+        // The layered style is set while the panel dismisses and cleared when its timer finishes.
+        const auto layered = [&] { return (GetWindowLongPtrW(overlay, GWL_EXSTYLE) & WS_EX_LAYERED) != 0; };
+        Check(WaitUntil([&] { return IsWindowVisible(overlay) && layered(); }) &&
+              WaitUntil([&] { return !IsWindowVisible(overlay) && !layered(); }), label);
+    };
+    Check(showHeldPanel(), "borrow keyboard focus and show the held panel");
 
     Keyboard keyboard(runtime);
     KBDLLHOOKSTRUCT escape{};
@@ -333,11 +367,18 @@ void TestShellSession(HWND overlay, HWND first, HWND second) {
           WaitUntil([&] { return FixtureGetForegroundWindow() == first && !IsWindowVisible(proxy); }),
           "Escape returns focus to the original window");
     keyboard.Handle(WM_SYSKEYUP, escape);
+    checkDismissal("finish the dismissal animation after Escape without another input");
 
-    Check(sendHotkey(first) && WaitUntil([&] {
-              return FixtureGetForegroundWindow() == proxy && runtime.inputSession.load() != 0;
-          }),
-          "hold a shell session open for unload");
+    Check(showHeldPanel(), "open the panel again after dismissal");
+    KBDLLHOOKSTRUCT alt{};
+    alt.vkCode = VK_LMENU;
+    keyboard.Handle(WM_SYSKEYUP, alt);
+    testKeyDown[VK_MENU].store(false);
+    Check(WaitUntil([&] { return FixtureGetForegroundWindow() == second && !IsWindowVisible(proxy); }),
+          "release Alt to activate the selected window");
+    checkDismissal("finish the dismissal animation after Alt release without another input");
+
+    Check(showHeldPanel(), "hold a shell session open for unload");
 }
 
 void TestLifetime(HINSTANCE module, HWND first, HWND second) {

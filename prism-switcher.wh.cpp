@@ -2,7 +2,7 @@
 // @id              prism-switcher
 // @name            Prism Switcher
 // @description     A native, customizable Alt+Tab switcher
-// @version         0.4.0
+// @version         0.4.1
 // @author          Gourav
 // @include         explorer.exe
 // @architecture    amd64
@@ -2120,7 +2120,7 @@ private:
                         detailsScheduled_ = false;
                     }
                     InvalidateRect(window_, nullptr, FALSE);
-                } else if (wParam == kMotionTimer && visible_) {
+                } else if (wParam == kMotionTimer && (visible_ || dismissal_.started)) {
                     StepMotion();
                 }
                 return 0;
