@@ -1,10 +1,17 @@
 # Changelog
 
-## Unreleased
+## 0.3.0
+
+- Added live DWM previews with selected-first loading, aspect-fit placement, and icon fallbacks for minimized and protected windows.
+- Added acrylic and solid materials, motion preferences, and animated selection borders. The grid stays stationary as the selection changes.
+- Added a standalone Win32 smoke test and a reproducible Windhawk 1.7.3 build. Deferred render-target resizing until paint to prevent allocations for hidden layout changes.
+- Reviewed the local CoverTabby fork for preview priority and selection feedback. Prism uses independent rendering and input code.
+
+## 0.2.0
 
 - Added a delayed, DPI-aware Direct2D and DirectWrite grid with mouse navigation, themes, accent settings, and a bounded icon cache.
 
-## Switching core milestone
+## 0.1.0
 
 - Implemented the foreground MRU catalog, task window filtering, scoped keyboard hook and activation flow.
 - Added session cancellation, foreground-change handling, and minimized-window restore with bounded retries.
@@ -12,6 +19,6 @@
 
 ## Research milestone
 
-- Researched the Windhawk 1.7.3 toolchain and the Windows Alt+Tab, DWM and DPI APIs.
+- Researched Windhawk 1.7.3 and the Windows Alt+Tab, DWM and DPI APIs.
 - Reviewed Simple Window Switcher, OverhauldedWin Alt+Tab, Alt+Tab Flip 3D, and both local copies of Nimbus Menu 2.0.0.
-- Set the Explorer process boundary, input dispatch, MRU and rendering design, and release checklist.
+- Documented the Explorer process boundary, input dispatch, MRU and rendering design, and release checklist.

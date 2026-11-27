@@ -2,12 +2,29 @@
 // @id              prism-switcher
 // @name            Prism Switcher
 // @description     A native, customizable Alt+Tab switcher
-// @version         0.2.0
+// @version         0.3.0
 // @author          Gourav
 // @include         explorer.exe
 // @architecture    amd64
 // @compilerOptions -ld2d1 -ldwrite -ldwmapi -lwtsapi32 -lwindowscodecs -lole32 -luuid -lgdi32 -ladvapi32
 // ==/WindhawkMod==
+
+// ==WindhawkModReadme==
+/*
+# Prism Switcher
+
+Tap Alt+Tab to switch immediately. Hold Alt to browse live window previews.
+Use Shift+Tab to reverse direction, the arrow keys to navigate, or click a
+card. Release Alt or press Enter to select. Escape cancels.
+
+The Settings tab controls the panel material, accent, preview mode, scale,
+monitor scope, grid, and animations. Prism respects Windows transparency,
+high contrast, and animation preferences.
+
+Built for Windhawk 1.7.3 on Windows 10 x64. Keep one Alt+Tab replacement
+enabled. Nimbus Menu uses separate Start and dock controls.
+*/
+// ==/WindhawkModReadme==
 
 // ==WindhawkModSettings==
 /*
@@ -20,6 +37,26 @@
 - accent: "system"
   $name: Accent color
   $description: Use system or enter a hexadecimal color such as "#7AB2FF".
+- material: acrylic
+  $name: Panel material
+  $options:
+  - acrylic: Acrylic
+  - solid: Solid
+- tintOpacity: 78
+  $name: Acrylic tint opacity (%)
+  $description: 40 to 100. Windows transparency preferences still apply.
+- thumbnails: true
+  $name: Live window previews
+  $description: Turn off to use a compact icon and title layout.
+- minimizedThumbnails: false
+  $name: Cached previews for minimized windows
+  $description: Use DWM's cached preview if available. Some apps provide a blank image while minimized.
+- animations: true
+  $name: Animations
+  $description: Apply brief opening and selection transitions. Respects Windows animation preferences.
+- motionDuration: 125
+  $name: Transition duration (ms)
+  $description: 60 to 220.
 - scale: 100
   $name: Interface scale (%)
   $description: 75 to 150, relative to the selected monitor's DPI.
@@ -70,6 +107,7 @@
 #include <new>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -81,10 +119,12 @@ constexpr UINT kNavigate = WM_APP + 3;
 constexpr UINT kCommit = WM_APP + 4;
 constexpr UINT kCancel = WM_APP + 5;
 constexpr UINT kSettingsChanged = WM_APP + 6;
+constexpr ULONG_PTR kAltMenuInputTag = 0x50726973;
 constexpr UINT_PTR kSessionTimer = 1;
 constexpr UINT_PTR kRestoreTimer = 2;
 constexpr UINT_PTR kShowTimer = 3;
 constexpr UINT_PTR kDetailsTimer = 4;
+constexpr UINT_PTR kMotionTimer = 5;
 constexpr UINT kSessionInterval = 125;
 constexpr UINT kRestoreInterval = 35;
 constexpr ULONGLONG kRestoreBudget = 250;
@@ -102,6 +142,12 @@ struct Settings {
     int rows = 2;
     int cornerRadius = 20;
     int holdDelay = 150;
+    int tintOpacity = 78;
+    int motionDuration = 125;
+    bool acrylic = true;
+    bool thumbnails = true;
+    bool minimizedThumbnails = false;
+    bool animations = true;
     bool monitorOnly = false;
     bool diagnostics = false;
 };
@@ -162,6 +208,12 @@ Settings ReadSettings() {
     settings.rows = std::clamp(Wh_GetIntSetting(L"rows"), 1, 3);
     settings.cornerRadius = std::clamp(Wh_GetIntSetting(L"cornerRadius"), 0, 28);
     settings.holdDelay = std::clamp(Wh_GetIntSetting(L"holdDelay"), 0, 500);
+    settings.acrylic = !StringSettingEquals(L"material", L"solid");
+    settings.tintOpacity = std::clamp(Wh_GetIntSetting(L"tintOpacity"), 40, 100);
+    settings.thumbnails = Wh_GetIntSetting(L"thumbnails") != 0;
+    settings.minimizedThumbnails = Wh_GetIntSetting(L"minimizedThumbnails") != 0;
+    settings.animations = Wh_GetIntSetting(L"animations") != 0;
+    settings.motionDuration = std::clamp(Wh_GetIntSetting(L"motionDuration"), 60, 220);
     settings.diagnostics = Wh_GetIntSetting(L"diagnostics") != 0;
     return settings;
 }
@@ -313,7 +365,7 @@ public:
                 ++next;
             }
         }
-        return context.windows;
+        return std::move(context.windows);
     }
 
 private:
@@ -326,6 +378,7 @@ struct Runtime {
     HANDLE uiThread = nullptr;
     std::atomic<HWND> window{nullptr};
     std::atomic<UINT_PTR> inputSession{0};
+    std::atomic<UINT_PTR> pendingBegin{0};
     std::atomic<DWORD> keyEpoch{0};
     std::atomic<bool> accepting{false};
 };
@@ -365,35 +418,21 @@ public:
             keyboard.down_[key] = KeyDown(key);
         }
         current_ = &keyboard;
+        DWORD result = ERROR_SUCCESS;
         HHOOK hook = SetWindowsHookExW(WH_KEYBOARD_LL, Hook, runtime.module, 0);
         if (hook) {
             Wh_Log(L"Prism keyboard hook installed");
             PumpMessages(runtime.stop);
-            UnhookWindowsHookEx(hook);
+            if (!UnhookWindowsHookEx(hook)) {
+                result = GetLastError();
+                Wh_Log(L"Prism keyboard hook removal failed (%lu)", result);
+            }
         } else {
-            Wh_Log(L"Prism keyboard hook failed (%lu)", GetLastError());
+            result = GetLastError();
+            Wh_Log(L"Prism keyboard hook failed (%lu)", result);
         }
         current_ = nullptr;
-        return 0;
-    }
-
-private:
-    static LRESULT CALLBACK Hook(int code, WPARAM message, LPARAM param) {
-        if (code == HC_ACTION && current_ &&
-            current_->Handle(message, *reinterpret_cast<const KBDLLHOOKSTRUCT*>(param))) {
-            return 1;
-        }
-        return CallNextHookEx(nullptr, code, message, param);
-    }
-
-    bool Post(UINT message, UINT_PTR session, LPARAM value = 0) const {
-        return PostMessageW(runtime_.window.load(), message, session, value) != FALSE;
-    }
-
-    void End(UINT command) {
-        if (const auto session = runtime_.inputSession.exchange(0)) {
-            Post(command, session);
-        }
+        return result;
     }
 
     bool Handle(WPARAM message, const KBDLLHOOKSTRUCT& event) {
@@ -406,6 +445,9 @@ private:
             key = (event.flags & LLKHF_EXTENDED) ? VK_RMENU : VK_LMENU;
         }
         if (key >= down_.size()) {
+            return false;
+        }
+        if ((event.flags & LLKHF_INJECTED) && event.dwExtraInfo == kAltMenuInputTag) {
             return false;
         }
         const bool alt = key == VK_LMENU || key == VK_RMENU;
@@ -462,6 +504,7 @@ private:
             }
             if (key != VK_TAB || !(event.flags & LLKHF_ALTDOWN) ||
                 !(down_[VK_LMENU] || down_[VK_RMENU]) ||
+                runtime_.pendingBegin.load() != 0 ||
                 ShellProcess() != GetCurrentProcessId()) {
                 return false;
             }
@@ -469,12 +512,14 @@ private:
                 ++nextSession_;
             }
             runtime_.inputSession.store(nextSession_);
+            runtime_.pendingBegin.store(nextSession_);
             const UINT command = KeyDown(VK_SHIFT) ? kBeginBackward : kBeginForward;
             if (Post(command, nextSession_, reinterpret_cast<LPARAM>(GetForegroundWindow()))) {
                 swallowed_[key] = true;
                 return true;
             }
             runtime_.inputSession.store(0);
+            runtime_.pendingBegin.store(0);
             return false;
         }
 
@@ -514,6 +559,26 @@ private:
             swallowed_[key] = true;
         }
         return handled;
+    }
+
+private:
+    static LRESULT CALLBACK Hook(int code, WPARAM message, LPARAM param) {
+        if (code == HC_ACTION && current_ &&
+            current_->Handle(message, *reinterpret_cast<const KBDLLHOOKSTRUCT*>(param))) {
+            return 1;
+        }
+        return CallNextHookEx(nullptr, code, message, param);
+    }
+
+    bool Post(UINT message, UINT_PTR session, LPARAM value = 0) const {
+        const HWND window = runtime_.window.load();
+        return window && PostMessageW(window, message, session, value) != FALSE;
+    }
+
+    void End(UINT command) {
+        if (const auto session = runtime_.inputSession.exchange(0)) {
+            Post(command, session);
+        }
     }
 
     static inline Keyboard* current_ = nullptr;
@@ -664,6 +729,7 @@ struct Layout {
     static Layout Measure(const RECT& work, float preferredScale, int count, const Settings& settings) {
         constexpr float preferredWidth = 186;
         Layout layout;
+        layout.previews = settings.thumbnails;
         layout.cardHeight = layout.previews ? 148.0f : 54.0f;
         const float width = static_cast<float>(work.right - work.left);
         const float height = static_cast<float>(work.bottom - work.top);
@@ -768,10 +834,83 @@ HICON ReadWindowIcon(HWND hwnd, UINT dpi) {
     return nullptr;
 }
 
+class LiveThumbnail {
+public:
+    LiveThumbnail() = default;
+    LiveThumbnail(const LiveThumbnail&) = delete;
+    LiveThumbnail& operator=(const LiveThumbnail&) = delete;
+    LiveThumbnail(LiveThumbnail&& other) noexcept : handle_(std::exchange(other.handle_, nullptr)) {}
+
+    ~LiveThumbnail() { Reset(); }
+
+    explicit operator bool() const { return handle_ != nullptr; }
+
+    void Reset() {
+        if (const auto handle = std::exchange(handle_, nullptr)) {
+            DwmUnregisterThumbnail(handle);
+        }
+    }
+
+    void Attach(HWND destination, HWND source, RECT area, bool minimizedAllowed) {
+        DWORD affinity = WDA_NONE;
+        const bool minimized = IsIconic(source) != FALSE;
+        if ((minimized && !minimizedAllowed) ||
+            (GetWindowDisplayAffinity(source, &affinity) && affinity != WDA_NONE) ||
+            FAILED(DwmRegisterThumbnail(destination, source, &handle_))) {
+            return;
+        }
+        SIZE size{};
+        if (FAILED(DwmQueryThumbnailSourceSize(handle_, &size)) || size.cx <= 0 || size.cy <= 0) {
+            Reset();
+            return;
+        }
+
+        DWM_THUMBNAIL_PROPERTIES properties{};
+        properties.dwFlags = DWM_TNP_RECTDESTINATION | DWM_TNP_VISIBLE;
+        properties.fVisible = TRUE;
+
+        // A maximized window can have an invisible resize frame outside the monitor.
+        RECT frame{}, visible{};
+        if (!minimized && IsZoomed(source) && GetWindowRect(source, &frame) &&
+            size.cx == frame.right - frame.left && size.cy == frame.bottom - frame.top &&
+            SUCCEEDED(DwmGetWindowAttribute(source, DWMWA_EXTENDED_FRAME_BOUNDS, &visible, sizeof(visible))) &&
+            IntersectRect(&visible, &visible, &frame)) {
+            properties.dwFlags |= DWM_TNP_RECTSOURCE;
+            properties.rcSource = {visible.left - frame.left, visible.top - frame.top,
+                                   visible.right - frame.left, visible.bottom - frame.top};
+            size = {visible.right - visible.left, visible.bottom - visible.top};
+        }
+        const int width = area.right - area.left;
+        const int height = area.bottom - area.top;
+        if (width <= 0 || height <= 0) {
+            Reset();
+            return;
+        }
+        const double scale = std::min(static_cast<double>(width) / size.cx,
+                                      static_cast<double>(height) / size.cy);
+        const LONG w = std::clamp(std::lround(size.cx * scale), 1L, static_cast<LONG>(width));
+        const LONG h = std::clamp(std::lround(size.cy * scale), 1L, static_cast<LONG>(height));
+        const LONG x = area.left + (width - w) / 2;
+        const LONG y = area.top + (height - h) / 2;
+        properties.rcDestination = {x, y, x + w, y + h};
+        if (FAILED(DwmUpdateThumbnailProperties(handle_, &properties))) {
+            Reset();
+        }
+    }
+
+private:
+    HTHUMBNAIL handle_ = nullptr;
+};
+
 struct Tile {
     int index = 0;
     std::wstring title;
     ComPtr<ID2D1Bitmap> icon;
+    LiveThumbnail preview;
+    bool closed = false;
+    bool previewAttempted = false;
+    float emphasis = 0;
+    float startEmphasis = 0;
 };
 
 class Overlay {
@@ -801,7 +940,10 @@ public:
         const auto& work = info.rcWork;
         const int width = work.right - work.left;
         const int height = work.bottom - work.top;
-        if (width <= 0 || height <= 0 ||
+        if (width <= 0 || height <= 0) {
+            return false;
+        }
+        if (MonitorFromWindow(window_, MONITOR_DEFAULTTONULL) != monitor &&
             !SetWindowPos(window_, nullptr, work.left + width / 2, work.top + height / 2,
                           1, 1, SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER)) {
             return false;
@@ -810,22 +952,34 @@ public:
         dpi_ = WindowDpi(window_);
         layout_ = Layout::Measure(work, dpi_ / 96.0f * settings.scale / 100.0f, total, settings);
         palette_ = Palette::Read(settings);
+        minimizedThumbnails_ = settings.minimizedThumbnails;
         const auto bounds = layout_.bounds;
-        if (!SetWindowPos(window_, HWND_TOPMOST, bounds.left, bounds.top, layout_.PixelWidth(),
-                          layout_.PixelHeight(), SWP_NOACTIVATE | SWP_NOOWNERZORDER)) {
+        RECT current{};
+        GetWindowRect(window_, &current);
+        if (!EqualRect(&bounds, &current) &&
+            !SetWindowPos(window_, nullptr, bounds.left, bounds.top, layout_.PixelWidth(),
+                          layout_.PixelHeight(), SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER)) {
             return false;
         }
+        ApplyBackdrop(settings);
         const int radius = static_cast<int>(std::lround(layout_.radius * layout_.scale));
-        HRGN region = radius ? CreateRoundRectRgn(0, 0, layout_.PixelWidth() + 1,
-            layout_.PixelHeight() + 1, radius * 2, radius * 2) : nullptr;
-        if (!SetWindowRgn(window_, region, FALSE) && region) {
-            DeleteObject(region);
+        const SIZE size{layout_.PixelWidth(), layout_.PixelHeight()};
+        if (radius != appliedRadius_ || size.cx != regionSize_.cx || size.cy != regionSize_.cy) {
+            HRGN region = radius ? CreateRoundRectRgn(0, 0, size.cx + 1, size.cy + 1, radius * 2, radius * 2)
+                                 : nullptr;
+            if ((!radius || region) && SetWindowRgn(window_, region, FALSE)) {
+                appliedRadius_ = radius;
+                regionSize_ = size;
+            } else if (region) {
+                DeleteObject(region);
+            }
         }
-        return EnsureTarget();
+        return true;
     }
 
     const Layout& Grid() const { return layout_; }
     int PageStart() const { return tiles_.empty() ? -1 : tiles_.front().index; }
+    bool HighContrast() const { return palette_.highContrast; }
 
     void SetPage(int selected, int total) {
         tiles_.clear();
@@ -838,6 +992,16 @@ public:
             Tile tile{};
             tile.index = index;
             tiles_.push_back(std::move(tile));
+        }
+    }
+
+    void PrimeSelection(const std::vector<WindowId>& windows, int selected) {
+        for (size_t slot = 0; slot < tiles_.size(); ++slot) {
+            auto& tile = tiles_[slot];
+            tile.startEmphasis = tile.emphasis;
+            if (tile.index == selected) {
+                PreparePreview(tile, static_cast<int>(slot), windows[selected]);
+            }
         }
     }
 
@@ -856,8 +1020,12 @@ public:
             return false;
         }
         const WindowId id = windows[next->index];
-        next->title = id.Exists() ? WindowTitle(id) : L"Window closed";
-        if (id.Exists()) {
+        next->closed = !id.Exists() || !IsTaskSurface(id.hwnd);
+        next->title = next->closed ? L"Window closed" : WindowTitle(id);
+        if (next->closed) {
+            next->preview.Reset();
+        } else {
+            PreparePreview(*next, static_cast<int>(next - tiles_.begin()), id);
             next->icon = IconFor(id);
         }
         ++loaded_;
@@ -881,6 +1049,26 @@ public:
         loaded_ = 0;
     }
 
+    bool MarkClosed(const std::vector<WindowId>& windows) {
+        bool changed = false;
+        for (auto& tile : tiles_) {
+            if (tile.title.empty() || tile.closed) {
+                continue;
+            }
+            const auto& id = windows[tile.index];
+            if (!id.Exists() || !IsTaskSurface(id.hwnd)) {
+                tile.closed = true;
+                tile.title = L"Window closed";
+                tile.preview.Reset();
+                changed = true;
+            } else if (tile.preview && !minimizedThumbnails_ && IsIconic(id.hwnd)) {
+                tile.preview.Reset();
+                changed = true;
+            }
+        }
+        return changed;
+    }
+
     bool HasPendingDetails() const { return loaded_ < tiles_.size(); }
 
     void Detach() {
@@ -889,7 +1077,7 @@ public:
         window_ = nullptr;
     }
 
-    bool Draw(int selected, int hover, int total) {
+    bool Draw(int selected, int hover, int total, float emphasis) {
         for (int attempt = 0; attempt < 2; ++attempt) {
             if (!EnsureTarget()) {
                 ResetTarget();
@@ -897,8 +1085,8 @@ public:
             }
             target_->BeginDraw();
             target_->SetTransform(D2D1::Matrix3x2F::Scale(layout_.scale, layout_.scale));
-            target_->Clear(palette_.surface);
-            DrawPanel(selected, hover, total);
+            target_->Clear(canvas_);
+            DrawPanel(selected, hover, total, emphasis);
             if (SUCCEEDED(target_->EndDraw())) {
                 return true;
             }
@@ -908,6 +1096,88 @@ public:
     }
 
 private:
+    enum class Backdrop { None, System, Accent };
+
+    void PreparePreview(Tile& tile, int slot, const WindowId& id) {
+        if (!layout_.previews || tile.previewAttempted || !id.Exists() || !IsTaskSurface(id.hwnd)) {
+            return;
+        }
+        tile.previewAttempted = true;
+        const auto area = layout_.Preview(slot);
+        const float scale = layout_.scale;
+        const RECT pixels{static_cast<LONG>(std::ceil((area.left + 3) * scale)),
+                          static_cast<LONG>(std::ceil((area.top + 3) * scale)),
+                          static_cast<LONG>(std::floor((area.right - 3) * scale)),
+                          static_cast<LONG>(std::floor((area.bottom - 3) * scale))};
+        tile.preview.Attach(window_, id.hwnd, pixels, minimizedThumbnails_);
+    }
+
+    void ApplyBackdrop(const Settings& settings) {
+        struct AccentPolicy {
+            DWORD state;
+            DWORD flags;
+            DWORD tint;
+            DWORD animation;
+        };
+        struct CompositionAttribute {
+            DWORD attribute;
+            const void* data;
+            SIZE_T bytes;
+        };
+        using SetComposition = BOOL(WINAPI*)(HWND, const CompositionAttribute*);
+        static const auto setComposition = reinterpret_cast<SetComposition>(
+            GetProcAddress(GetModuleHandleW(L"user32.dll"), "SetWindowCompositionAttribute"));
+
+        // The published composition API has no SDK declaration for the legacy accent policy.
+        const auto setAccent = [&](DWORD state, DWORD tint) {
+            constexpr DWORD kAccentPolicy = 19;
+            const AccentPolicy accent{state, 0, tint, 0};
+            const CompositionAttribute attribute{kAccentPolicy, &accent, sizeof(accent)};
+            return setComposition && setComposition(window_, &attribute);
+        };
+        if (backdrop_ == Backdrop::System) {
+            const DWM_SYSTEMBACKDROP_TYPE none = DWMSBT_NONE;
+            DwmSetWindowAttribute(window_, DWMWA_SYSTEMBACKDROP_TYPE, &none, sizeof(none));
+            const MARGINS zero{};
+            DwmExtendFrameIntoClientArea(window_, &zero);
+        } else if (backdrop_ == Backdrop::Accent) {
+            setAccent(0, 0);
+        }
+        backdrop_ = Backdrop::None;
+        canvas_ = palette_.surface;
+        if (!settings.acrylic || settings.tintOpacity == 100 || palette_.highContrast ||
+            !PersonalizationValue(L"EnableTransparency", 1) || GetSystemMetrics(SM_REMOTESESSION)) {
+            return;
+        }
+        SYSTEM_POWER_STATUS power{};
+        if (GetSystemPowerStatus(&power) && power.SystemStatusFlag) {
+            return;
+        }
+
+        const BOOL dark = palette_.dark;
+        DwmSetWindowAttribute(window_, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark, sizeof(dark));
+        const DWM_SYSTEMBACKDROP_TYPE acrylic = DWMSBT_TRANSIENTWINDOW;
+        if (SUCCEEDED(DwmSetWindowAttribute(window_, DWMWA_SYSTEMBACKDROP_TYPE, &acrylic, sizeof(acrylic)))) {
+            const MARGINS full{-1, -1, -1, -1};
+            if (SUCCEEDED(DwmExtendFrameIntoClientArea(window_, &full))) {
+                backdrop_ = Backdrop::System;
+                canvas_.a = settings.tintOpacity / 200.0f;
+                return;
+            }
+            const DWM_SYSTEMBACKDROP_TYPE none = DWMSBT_NONE;
+            DwmSetWindowAttribute(window_, DWMWA_SYSTEMBACKDROP_TYPE, &none, sizeof(none));
+        }
+
+        constexpr DWORD kEnableAcrylic = 4;
+        const auto channel = [](float value) { return static_cast<DWORD>(std::lround(value * 255)); };
+        const DWORD tint = (channel(settings.tintOpacity / 100.0f) << 24) |
+            (channel(canvas_.b) << 16) | (channel(canvas_.g) << 8) | channel(canvas_.r);
+        if (setAccent(kEnableAcrylic, tint)) {
+            backdrop_ = Backdrop::Accent;
+            canvas_.a = 0.0f;
+        }
+    }
+
     struct CachedIcon {
         WindowId window;
         UINT dpi;
@@ -1004,7 +1274,19 @@ private:
             if (SUCCEEDED(imaging_->CreateBitmapFromHICON(borrowed, source.GetAddressOf())) &&
                 SUCCEEDED(WICConvertBitmapSource(GUID_WICPixelFormat32bppPBGRA, source.Get(),
                                                  premultiplied.GetAddressOf()))) {
-                target_->CreateBitmapFromWicBitmap(premultiplied.Get(), bitmap.GetAddressOf());
+                UINT width = 0, height = 0;
+                premultiplied->GetSize(&width, &height);
+                constexpr UINT limit = 96;
+                const UINT side = std::max(width, height);
+                ComPtr<IWICBitmapScaler> scaler;
+                if (side > limit && SUCCEEDED(imaging_->CreateBitmapScaler(scaler.GetAddressOf())) &&
+                    SUCCEEDED(scaler->Initialize(premultiplied.Get(),
+                        std::max(1U, width * limit / side), std::max(1U, height * limit / side),
+                        WICBitmapInterpolationModeFant))) {
+                    target_->CreateBitmapFromWicBitmap(scaler.Get(), bitmap.GetAddressOf());
+                } else if (side <= limit) {
+                    target_->CreateBitmapFromWicBitmap(premultiplied.Get(), bitmap.GetAddressOf());
+                }
             }
         }
         if (icons_.size() == 96) {
@@ -1046,7 +1328,7 @@ private:
                           D2D1::Point2F(rect.right, rect.top + 3), brush_.Get(), 1.0f);
     }
 
-    void DrawPanel(int selected, int hover, int total) {
+    void DrawPanel(int selected, int hover, int total, float emphasis) {
         const float width = layout_.width;
         const float height = layout_.height;
         constexpr float pad = Layout::padding;
@@ -1061,38 +1343,60 @@ private:
         Text(position, count_.Get(), D2D1::RectF(width - 67, 7, width - pad, 43), palette_.muted);
 
         for (size_t slot = 0; slot < tiles_.size(); ++slot) {
-            const Tile& tile = tiles_[slot];
+            Tile& tile = tiles_[slot];
             const auto rect = layout_.Card(static_cast<int>(slot));
             const bool active = tile.index == selected;
-            const auto fill = active ? Mix(palette_.card, palette_.accent, 0.13f) :
-                (tile.index == hover ? Mix(palette_.card, palette_.text, 0.07f) : palette_.card);
-            Fill(rect, 11, fill);
-            Border(rect, 11, active ? palette_.accent : palette_.line, active ? 1.8f : 0.8f);
+            tile.emphasis = std::lerp(tile.startEmphasis, active ? 1.0f : 0.0f, emphasis);
+            const float highlight = std::max(active ? 0.38f : 0.0f, tile.emphasis);
+            const auto fill = tile.index == hover ? Mix(palette_.card, palette_.text, 0.07f) : palette_.card;
+            Fill(rect, 11, Mix(fill, palette_.accent, 0.14f * highlight));
+            Border(rect, 11, Mix(palette_.line, palette_.accent, highlight),
+                   std::lerp(0.8f, palette_.highContrast ? 2.5f : 1.8f, highlight));
 
-            const auto preview = layout_.Preview(static_cast<int>(slot));
-            Fill(preview, 6, palette_.preview);
-            const float cx = (preview.left + preview.right) * 0.5f;
-            const float cy = (preview.top + preview.bottom) * 0.5f;
-            DrawIcon(tile, D2D1::RectF(cx - 18, cy - 18, cx + 18, cy + 18));
-            const float cyLabel = rect.bottom - 19;
-            DrawIcon(tile, D2D1::RectF(rect.left + 12, cyLabel - 9, rect.left + 30, cyLabel + 9));
+            if (layout_.previews) {
+                const auto preview = layout_.Preview(static_cast<int>(slot));
+                Fill(preview, 6, palette_.preview);
+                if (!tile.preview) {
+                    const float cx = (preview.left + preview.right) * 0.5f;
+                    const float cy = (preview.top + preview.bottom) * 0.5f;
+                    DrawIcon(tile, D2D1::RectF(cx - 18, cy - 18, cx + 18, cy + 18));
+                }
+            }
+            const float cyLabel = layout_.previews ? rect.bottom - 19 : (rect.bottom + rect.top) * 0.5f;
+            const float iconSize = layout_.previews ? 9 : 12;
+            DrawIcon(tile, D2D1::RectF(rect.left + 12, cyLabel - iconSize,
+                                      rect.left + 12 + 2 * iconSize, cyLabel + iconSize));
             if (!tile.title.empty()) {
-                Text(tile.title, label_.Get(), D2D1::RectF(rect.left + 38, rect.bottom - 34,
-                     rect.right - 10, rect.bottom - 5), palette_.text);
+                Text(tile.title, label_.Get(), D2D1::RectF(rect.left + 20 + 2 * iconSize, cyLabel - 15,
+                     rect.right - 10, cyLabel + 15), tile.closed ? palette_.muted : palette_.text);
             }
         }
 
-        const std::wstring_view legend = width >= 360 ?
+        const int pages = (total + layout_.Capacity() - 1) / layout_.Capacity();
+        const bool showPage = pages > 1 && width >= 340;
+        const float legendRight = width - pad - (showPage ? 94 : 0);
+        const std::wstring_view legend = legendRight >= 340 ?
             L"\x2190 \x2191 \x2193 \x2192  Navigate     Enter  Select     Esc  Cancel" :
             L"Enter  Select     Esc  Cancel";
-        Text(legend, detail_.Get(), D2D1::RectF(pad + 1, height - 31, width - pad, height - 7),
+        Text(legend, detail_.Get(), D2D1::RectF(pad + 1, height - 31, legendRight, height - 7),
              palette_.muted);
+        if (showPage) {
+            const auto page = L"Page " + std::to_wstring(selected / layout_.Capacity() + 1) +
+                              L" of " + std::to_wstring(pages);
+            Text(page, count_.Get(), D2D1::RectF(legendRight + 8, height - 31, width - pad, height - 7),
+                 palette_.muted);
+        }
     }
 
     HWND window_ = nullptr;
     UINT dpi_ = 96;
     Layout layout_;
     Palette palette_{};
+    D2D1_COLOR_F canvas_{};
+    SIZE regionSize_{};
+    int appliedRadius_ = 0;
+    Backdrop backdrop_ = Backdrop::None;
+    bool minimizedThumbnails_ = false;
     std::vector<Tile> tiles_;
     size_t loaded_ = 0;
     std::vector<CachedIcon> icons_;
@@ -1195,6 +1499,9 @@ private:
         }
         const BOOL excludeFromPeek = TRUE;
         DwmSetWindowAttribute(window_, DWMWA_EXCLUDED_FROM_PEEK, &excludeFromPeek, sizeof(excludeFromPeek));
+        const BOOL disableDwmTransitions = TRUE;
+        DwmSetWindowAttribute(window_, DWMWA_TRANSITIONS_FORCEDISABLED, &disableDwmTransitions,
+                              sizeof(disableDwmTransitions));
         if (!overlay_.Initialize(window_)) {
             Wh_Log(L"Prism Direct2D or DirectWrite initialization failed");
             return false;
@@ -1268,6 +1575,7 @@ private:
         failed_ = true;
         runtime_.accepting.store(false);
         runtime_.inputSession.store(0);
+        runtime_.pendingBegin.store(0);
         EndSession();
         ClearRestore();
         Wh_Log(L"Prism returned keyboard switching to Windows after an internal error");
@@ -1281,7 +1589,10 @@ private:
         switch (message) {
             case kBeginForward:
             case kBeginBackward:
-                Begin(wParam, reinterpret_cast<HWND>(lParam), message == kBeginBackward);
+                if (wParam && runtime_.pendingBegin.load() == wParam) {
+                    Begin(wParam, reinterpret_cast<HWND>(lParam), message == kBeginBackward);
+                    runtime_.pendingBegin.store(0);
+                }
                 return 0;
             case kNavigate:
                 if (session_.id == wParam) {
@@ -1317,12 +1628,15 @@ private:
                         detailsScheduled_ = false;
                     }
                     InvalidateRect(window_, nullptr, FALSE);
+                } else if (wParam == kMotionTimer && visible_) {
+                    StepMotion();
                 }
                 return 0;
             case WM_PAINT:
                 ValidateRect(hwnd, nullptr);
                 if (visible_) {
-                    if (!overlay_.Draw(session_.selected, hover_, static_cast<int>(session_.windows.size()))) {
+                    if (!overlay_.Draw(session_.selected, hover_, static_cast<int>(session_.windows.size()),
+                                       selectionEmphasis_)) {
                         FailOpen();
                     } else {
                         QueueDetails();
@@ -1355,8 +1669,11 @@ private:
                 return 0;
             case WM_MOUSEWHEEL:
                 if (visible_) {
-                    const int delta = GET_WHEEL_DELTA_WPARAM(wParam);
-                    Move(delta > 0 ? Direction::Previous : Direction::Next);
+                    wheelDelta_ += GET_WHEEL_DELTA_WPARAM(wParam);
+                    if (std::abs(wheelDelta_) >= WHEEL_DELTA) {
+                        Move(wheelDelta_ > 0 ? Direction::Previous : Direction::Next);
+                        wheelDelta_ %= WHEEL_DELTA;
+                    }
                 }
                 return 0;
             case WM_DISPLAYCHANGE:
@@ -1408,6 +1725,7 @@ private:
             EndSession();
             return;
         }
+        MaskBareAltRelease();
         session_.monitor = ChooseMonitor(settings_.monitor, origin);
         catalog_.Record(origin);
         session_.windows = catalog_.Collect(settings_.monitorOnly ? session_.monitor : nullptr);
@@ -1447,9 +1765,27 @@ private:
                (session_.originTask && TaskWindow(foreground) == session_.originTask);
     }
 
+    void MaskBareAltRelease() {
+        if (runtime_.inputSession.load() != session_.id || !KeyDown(VK_MENU) ||
+            KeyDown(VK_CONTROL) || KeyDown(VK_LWIN) || KeyDown(VK_RWIN)) {
+            return;
+        }
+        // A swallowed Tab leaves the app with a bare Alt press. Use the unassigned
+        // virtual key so the subsequent Alt release does not open the app menu.
+        INPUT key{};
+        key.type = INPUT_KEYBOARD;
+        key.ki.wVk = 0xE8;
+        key.ki.dwExtraInfo = kAltMenuInputTag;
+        INPUT pair[2]{key, key};
+        pair[1].ki.dwFlags = KEYEVENTF_KEYUP;
+        SendInput(ARRAYSIZE(pair), pair, sizeof(INPUT));
+    }
+
     void CheckSession() {
         if (runtime_.inputSession.load() != session_.id || !KeyDown(VK_MENU) || !OriginStillFocused()) {
             EndSession();
+        } else if (visible_ && overlay_.MarkClosed(session_.windows)) {
+            InvalidateRect(window_, nullptr, FALSE);
         }
     }
 
@@ -1459,22 +1795,88 @@ private:
                 session_.windows.front().hwnd == session_.originTask)) {
             return;
         }
+        const auto elapsed = GetTickCount64() - session_.began;
+        if (elapsed < static_cast<ULONGLONG>(settings_.holdDelay)) {
+            if (!SetTimer(window_, kShowTimer, settings_.holdDelay - static_cast<UINT>(elapsed), nullptr)) {
+                FailOpen();
+            }
+            return;
+        }
         const int total = static_cast<int>(session_.windows.size());
         if (!overlay_.Configure(session_.monitor, total, settings_)) {
-            FailOpen();
+            EndSession();
             return;
         }
         // Positioning and device initialization can outlast a quick release.
-        if (runtime_.inputSession.load() != session_.id || !KeyDown(VK_MENU)) {
+        if (runtime_.inputSession.load() != session_.id || !KeyDown(VK_MENU) || !OriginStillFocused()) {
             return;
         }
         overlay_.SetPage(session_.selected, total);
+        BOOL systemAnimations = TRUE;
+        SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &systemAnimations, 0);
+        animate_ = settings_.animations && systemAnimations && !overlay_.HighContrast();
+        const auto& grid = overlay_.Grid();
+        openOffset_ = animate_ ? static_cast<int>(std::lround(8 * grid.scale)) : 0;
+        openTime_ = animate_ ? GetTickCount64() : 0;
+        y_ = grid.bounds.top + openOffset_;
         visible_ = true;
-        ShowWindow(window_, SW_SHOWNOACTIVATE);
+        if (!SetWindowPos(window_, HWND_TOPMOST, grid.bounds.left, y_, 0, 0,
+                          SWP_SHOWWINDOW | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER)) {
+            FailOpen();
+            return;
+        }
+        if (animate_ && !SetTimer(window_, kMotionTimer, 15, nullptr)) {
+            FinishMotion();
+        }
+        overlay_.PrimeSelection(session_.windows, session_.selected);
         InvalidateRect(window_, nullptr, FALSE);
         UpdateWindow(window_);
         if (settings_.diagnostics && visible_) {
             Wh_Log(L"Prism overlay presented after %llu ms", GetTickCount64() - session_.began);
+        }
+    }
+
+    void PositionFrame(int y) {
+        if (y != y_) {
+            const auto& bounds = overlay_.Grid().bounds;
+            if (SetWindowPos(window_, nullptr, bounds.left, y, 0, 0,
+                             SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER)) {
+                y_ = y;
+            }
+        }
+    }
+
+    void FinishMotion() {
+        KillTimer(window_, kMotionTimer);
+        openTime_ = 0;
+        selectionTime_ = 0;
+        selectionEmphasis_ = 1;
+        PositionFrame(overlay_.Grid().bounds.top);
+    }
+
+    void StepMotion() {
+        const ULONGLONG now = GetTickCount64();
+        const auto progress = [&](ULONGLONG start) {
+            const float remaining = 1 - std::min(1.0f, (now - start) / static_cast<float>(settings_.motionDuration));
+            return 1 - remaining * remaining * remaining;
+        };
+        if (openTime_) {
+            const float eased = progress(openTime_);
+            PositionFrame(overlay_.Grid().bounds.top +
+                          static_cast<int>(std::lround(openOffset_ * (1 - eased))));
+            if (eased >= 1) {
+                openTime_ = 0;
+            }
+        }
+        if (selectionTime_) {
+            selectionEmphasis_ = progress(selectionTime_);
+            if (selectionEmphasis_ >= 1) {
+                selectionTime_ = 0;
+            }
+            InvalidateRect(window_, nullptr, FALSE);
+        }
+        if (!openTime_ && !selectionTime_) {
+            KillTimer(window_, kMotionTimer);
         }
     }
 
@@ -1524,6 +1926,14 @@ private:
                         hover_ = -1;
                         pressedTile_ = -1;
                     }
+                    overlay_.PrimeSelection(session_.windows, next);
+                    if (animate_) {
+                        selectionTime_ = GetTickCount64();
+                        selectionEmphasis_ = 0;
+                        if (!openTime_ && !SetTimer(window_, kMotionTimer, 15, nullptr)) {
+                            FinishMotion();
+                        }
+                    }
                     InvalidateRect(window_, nullptr, FALSE);
                 }
                 return;
@@ -1540,6 +1950,10 @@ private:
         KillTimer(window_, kSessionTimer);
         KillTimer(window_, kShowTimer);
         KillTimer(window_, kDetailsTimer);
+        KillTimer(window_, kMotionTimer);
+        openTime_ = 0;
+        selectionTime_ = 0;
+        selectionEmphasis_ = 1;
         detailsScheduled_ = false;
         if (visible_) {
             visible_ = false;
@@ -1547,6 +1961,7 @@ private:
         }
         hover_ = -1;
         pressedTile_ = -1;
+        wheelDelta_ = 0;
         overlay_.Clear();
         session_ = {};
     }
@@ -1576,10 +1991,7 @@ private:
         const HWND current = GetForegroundWindow();
         const HWND foregroundTask = TaskWindow(current);
         if (foregroundTask == window.hwnd && !IsIconic(window.hwnd)) {
-            if (settings_.diagnostics) {
-                Wh_Log(L"Prism activation confirmed");
-            }
-            ClearRestore();
+            FinishRestore();
             return;
         }
         if (!window.Exists() || !IsTaskSurface(window.hwnd) ||
@@ -1606,11 +2018,16 @@ private:
             }
         }
         if (TaskWindow(GetForegroundWindow()) == window.hwnd) {
-            if (settings_.diagnostics) {
-                Wh_Log(L"Prism activation confirmed");
-            }
-            ClearRestore();
+            FinishRestore();
         }
+    }
+
+    void FinishRestore() {
+        if (settings_.diagnostics) {
+            Wh_Log(L"Prism activation confirmed after %llu ms",
+                   GetTickCount64() - (restore_.deadline - kRestoreBudget));
+        }
+        ClearRestore();
     }
 
     void ClearRestore() {
@@ -1637,8 +2054,15 @@ private:
     bool failed_ = false;
     bool visible_ = false;
     bool detailsScheduled_ = false;
+    bool animate_ = false;
+    int openOffset_ = 0;
+    int y_ = 0;
+    ULONGLONG openTime_ = 0;
+    ULONGLONG selectionTime_ = 0;
+    float selectionEmphasis_ = 1;
     int hover_ = -1;
     int pressedTile_ = -1;
+    int wheelDelta_ = 0;
 };
 
 }  // namespace

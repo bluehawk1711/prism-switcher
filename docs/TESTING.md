@@ -1,22 +1,36 @@
 # Test checklist
 
-Target Windows 10 Pro 22H2 x64 (19045), Windhawk 1.7.3 and its bundled LLVM MinGW compiler. Run Windows 11 and additional setup cases where shown.
+## Verified on Windows 10
+
+The host ran Windows 10 Pro 22H2 x64, build 19045, and Windhawk 1.7.3 with bundled Clang 20.1.3. The x64 mod compiled and linked against the installed Windhawk import library with warnings treated as errors. The standalone fixtures executed on the interactive desktop with the local Nimbus Menu 2.0.0 dock active.
+
+| Area | Evidence |
+| --- | --- |
+| Input state machine | Drove the actual hook handler with fixture key states and a Win32 message queue. Verified forward and reverse order, paired releases, arrow navigation, Enter, Escape, dual Alt, pending-message backpressure, and pass-through for Ctrl/Win/AltGr, injected Tab, Alt+Space, and Alt+F4. |
+| Hook and UI lifecycle | Installed and removed a real low-level keyboard hook with capture disabled during the fixture. Tested creation and shutdown of the hidden UI through the mod callbacks in a standalone process. |
+| Window catalog | Verified MRU ordering, minimized windows, owned dialogs, explicit application windows, and exclusions for hidden, cloaked and tool windows. The real Nimbus dock stayed outside the catalog. |
+| Layout and rendering | Checked high-DPI portrait and small work area geometry, a light icon-only page, actual Direct2D/DirectWrite output, foreground preservation and physical-pixel hit testing. Visually inspected the dark panel with fixture windows. |
+| DWM previews | Changed the pixels in a visible source window and observed the same change inside Prism without repainting the panel. Checked icon fallback for minimized and capture-protected sources. |
+| Performance | In the final fixture run, configuration took 0.66 ms and the first frame took 26.21 ms from the start of configuration, including a DWM flush. Those timings exclude the hold delay and the input-to-activation path. The input thread recorded 0 ms CPU in one 500 ms idle sample. After 100 hidden layout changes, private bytes, 10 GDI objects and 16 USER objects were unchanged in the fixture. |
+
+The host's Windows transparency setting was off during these tests, so the rendered panel used the solid fallback. The build script does not install the mod or change Windhawk settings.
+
+## End-to-end and compatibility checklist
 
 | Area | Verification | Status |
 | --- | --- | --- |
-| Build | Compile and link the single source with the bundled x64 compiler and Windhawk 1.7.3 import library. | Pending |
-| First switch | Open three distinct windows. Tap Alt+Tab and verify A → B → A with no flash. Hold Alt and verify the first card choice and steady MRU ordering across repeated Tab. | Pending |
-| Direction and exit | Check Alt+Shift+Tab, arrows, Enter, Esc, releasing the last of two Alt keys and quick repeats. Confirm the origin stays focused until selection. | Pending |
-| Mouse | Hover tiles, wheel through a page boundary, click a thumbnail or its title, and move focus to a different app during an active session. | Pending |
-| Windows | Check classic Win32, a 32-bit app, Explorer folders, Store/UWP windows, modal dialogs, minimized and maximized windows, and closing a selected window mid-session. | Pending |
-| Filtering | Inspect hidden, cloaked, tool and utility windows. Switch virtual desktops and check that other-desktop windows are absent. | Pending |
-| Fullscreen and elevation | Test borderless and exclusive fullscreen, foreground elevated apps, and activation of an elevated app. Record any native fallback. | Pending |
-| Shortcut coexistence | Test Alt+F4, Alt+Space, Ctrl+Space, Ctrl+Alt+Tab, Win+Tab, AltGr, keyboard layout changes, Ctrl+Shift+Esc, and Ctrl+Alt+Delete. | Pending |
-| Displays | Test negative coordinates, mixed 100/150/200% DPI, portrait work area, current-monitor scope and unplugging a monitor while open. | Pending |
-| Materials | Check system/light/dark, custom and system accent, acrylic and solid, multiple DPIs, high contrast, and Windows animation/transparency settings. | Pending |
-| Previews | Test resizing, minimized and protected-content fallback, title ellipsis, app icons, and rapid page changes with many windows. | Pending |
-| Lifecycle | Disable during a held chord, enable again, lock/unlock, restart Explorer, and check no duplicate hooks, overlays or stale selections. | Pending |
-| Nimbus Menu | Run with the installed local 2.0.0 build. Exercise Start, dock, taskbar work areas, previews, notification UI and launching 32/64-bit apps. | Pending |
-| Other mods | Test alongside taskbar and window-animation mods and record the mod versions. Only one replacement should own Alt+Tab during this check. | Pending |
-| Windows 11 | Verify windows on 21H2 and on a 22621+ build with the official backdrop. Check behavior with native browser-tab integration enabled. | Pending |
-| Performance | Measure Alt-down to completed first frame and release to foreground. Sample idle and active CPU, private bytes, user/GDI handles and 100-session resource deltas in Explorer. | Pending |
+| Windhawk install and first switch | Install into Windhawk 1.7.3. Tap physical Alt+Tab between three windows, confirm A → B → A without a flash, then hold Alt and repeat Tab. Record release-to-foreground latency. | Pending |
+| Direction and exit | Use physical reverse, arrows, Enter and Escape. Test holding both Alt keys, menu behavior after Alt release, and rapid sessions. | Pending |
+| Mouse | Hover and click live previews, wheel across a page boundary, and switch focus externally while the panel is open. | Pending |
+| Window types | Test foreground activation for a 32-bit app, Explorer folders, UWP windows, modal dialogs, iconic and maximized windows. Close a selected window mid-session. | Pending |
+| Filtering | Switch between virtual desktops and verify absence of other-desktop windows. Test taskbar flyouts and menus. | Pending |
+| Fullscreen and elevation | Test borderless and exclusive fullscreen, foreground elevated apps, and activation of an elevated app. Record native fallback behavior. | Pending |
+| Shortcut coexistence | On physical input, test Alt+F4, Nimbus Alt+Space or Ctrl+Space, Ctrl+Alt+Tab, Win+Tab, AltGr, layout changes, Ctrl+Shift+Esc and Ctrl+Alt+Delete. | Pending |
+| Displays | Test multiple physical monitors with negative coordinates and mixed 100/150/200% DPI. Check current-monitor scope and unplugging a monitor while open. | Pending |
+| Materials | View Windows 10 acrylic with Windows transparency enabled. Confirm Windows high contrast, reduced motion, and real light/dark and system theme changes. | Pending |
+| Previews | Resize a source, cycle many pages and test DWM's cached minimized images, mixed-script titles, and packaged app icons. | Pending |
+| Lifecycle | Test a Windhawk disable while Alt is held, enable, lock/unlock and Explorer restart. Confirm the native switcher returns on disable. | Pending |
+| Nimbus Menu | With Prism enabled in Windhawk, operate the active local Nimbus Menu version and test Start, dock previews, app launching and notification UI. | Pending |
+| Other mods | Test alongside taskbar and window-animation mods and record their versions. Keep one Alt+Tab replacement enabled. | Pending |
+| Windows 11 | Verify 21H2 and build 22621 or later, including the official acrylic backdrop and excluded browser tabs. | Pending |
+| Profiling | Sample Explorer private bytes, idle and active CPU, and window/GDI handle counts across 100 complete desktop sessions using the installed mod. | Pending |
