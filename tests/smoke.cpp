@@ -1,11 +1,13 @@
 #include <windows.h>
 #include <array>
+#include <atomic>
 
 namespace {
 
 HWND shellFixture = nullptr;
-std::array<bool, 256> testKeyDown{};
-bool emulateKeys = false;
+std::array<std::atomic<bool>, 256> testKeyDown{};
+std::atomic<bool> emulateKeys{false};
+std::atomic<HWND> fixtureForeground{nullptr};
 
 SHORT WINAPI FixtureKeyState(int key) {
     if (emulateKeys) {
@@ -18,11 +20,28 @@ HWND WINAPI FixtureShellWindow() {
     return shellFixture ? shellFixture : ::GetShellWindow();
 }
 
+HWND WINAPI FixtureGetForegroundWindow() {
+    const HWND simulated = fixtureForeground.load();
+    return simulated ? simulated : ::GetForegroundWindow();
+}
+
+BOOL WINAPI FixtureSetForegroundWindow(HWND window) {
+    if (fixtureForeground.load()) {
+        fixtureForeground.store(window);
+        return TRUE;
+    }
+    return ::SetForegroundWindow(window);
+}
+
 }  // namespace
 
 #define GetAsyncKeyState FixtureKeyState
 #define GetShellWindow FixtureShellWindow
+#define GetForegroundWindow FixtureGetForegroundWindow
+#define SetForegroundWindow FixtureSetForegroundWindow
 #include "../prism-switcher.wh.cpp"
+#undef SetForegroundWindow
+#undef GetForegroundWindow
 #undef GetShellWindow
 #undef GetAsyncKeyState
 
@@ -235,7 +254,56 @@ ULONGLONG ThreadCpuTime(HANDLE thread) {
     return k.QuadPart + u.QuadPart;
 }
 
-void TestLifetime(HINSTANCE module) {
+template <typename Predicate>
+bool WaitUntil(Predicate condition) {
+    for (int attempt = 0; attempt < 100 && !condition(); ++attempt) {
+        Pump();
+        Sleep(5);
+    }
+    return condition();
+}
+
+void TestShellSession(HWND overlay, HWND first, HWND second) {
+    auto& runtime = *g_runtime;
+    const HWND proxy = runtime.focusProxy.load();
+    Check(proxy != nullptr, "initialize the transparent focus window");
+    if (!proxy) {
+        return;
+    }
+    fixtureForeground.store(first);
+    runtime.accepting.store(true);
+    emulateKeys.store(true);
+
+    const auto sendHotkey = [&](HWND origin) {
+        return PostMessageW(overlay, kShellHotkey, 0, reinterpret_cast<LPARAM>(origin)) != FALSE;
+    };
+    Check(sendHotkey(first) && WaitUntil([&] {
+              return FixtureGetForegroundWindow() == second && !IsWindowVisible(overlay) &&
+                     !IsWindowVisible(proxy);
+          }),
+          "commit a shell hotkey tap after Alt was released without showing the panel");
+
+    fixtureForeground.store(first);
+    testKeyDown[VK_MENU].store(true);
+    Check(sendHotkey(first) && WaitUntil([&] {
+              return FixtureGetForegroundWindow() == proxy && runtime.inputSession.load() != 0;
+          }), "borrow keyboard focus for a held shell hotkey");
+
+    Keyboard keyboard(runtime);
+    KBDLLHOOKSTRUCT escape{};
+    escape.vkCode = VK_ESCAPE;
+    Check(keyboard.Handle(WM_SYSKEYDOWN, escape) &&
+          WaitUntil([&] { return FixtureGetForegroundWindow() == first && !IsWindowVisible(proxy); }),
+          "Escape returns focus to the original window");
+    keyboard.Handle(WM_SYSKEYUP, escape);
+
+    Check(sendHotkey(first) && WaitUntil([&] {
+              return FixtureGetForegroundWindow() == proxy && runtime.inputSession.load() != 0;
+          }),
+          "hold a shell session open for unload");
+}
+
+void TestLifetime(HINSTANCE module, HWND first, HWND second) {
     Runtime runtime;
     runtime.module = module;
     runtime.stop = CreateEventW(nullptr, TRUE, FALSE, nullptr);
@@ -265,6 +333,7 @@ void TestLifetime(HINSTANCE module) {
     }
     CloseHandle(runtime.stop);
 
+    fixtureForeground.store(second);
     Wh_ModAfterInit();
     HWND window = nullptr;
     if (g_runtime) {
@@ -274,8 +343,17 @@ void TestLifetime(HINSTANCE module) {
         }
     }
     Check(window && IsWindow(window) && !IsWindowVisible(window), "initialize the hidden UI through Windhawk callbacks");
+    const HWND proxy = window ? g_runtime->focusProxy.load() : nullptr;
+    if (window) {
+        TestShellSession(window, first, second);
+    }
     Wh_ModBeforeUninit();
+    testKeyDown[VK_MENU].store(false);
+    emulateKeys.store(false);
     Check(!g_runtime && (!window || !IsWindow(window)), "join workers and destroy the hidden UI on unload");
+    Check(proxy && !IsWindow(proxy) && FixtureGetForegroundWindow() == first,
+          "unload returns borrowed focus and destroys the focus window");
+    fixtureForeground.store(nullptr);
 }
 
 double Millis(LARGE_INTEGER begin, LARGE_INTEGER end, LARGE_INTEGER frequency) {
@@ -448,12 +526,12 @@ int main() {
               "draw a later page in icon-only mode");
         overlay.Detach();
     }
+    TestLifetime(module, first, second);
     for (HWND window : {overlayWindow, appWindow, owned, protectedWindow, cloaked,
                         tool, hidden, minimized, second, first}) {
         DestroyWindow(window);
     }
     UnregisterClassW(klass.lpszClassName, module);
-    TestLifetime(module);
     if (SUCCEEDED(com)) {
         CoUninitialize();
     }

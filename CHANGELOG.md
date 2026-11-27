@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.3.1
+
+- Handle Alt+Tab and Alt+Shift+Tab from elevated windows such as the Windhawk 1.7.3 editor. Prism can start from Explorer's existing system hotkey when its keyboard hook cannot see the Tab press.
+- Return focus to the original window when an elevated session is cancelled or the mod is disabled. Quick taps still skip the overlay.
+
 ## 0.3.0
 
 - Added live DWM previews with selected-first loading, aspect-fit placement, and icon fallbacks for minimized and protected windows.

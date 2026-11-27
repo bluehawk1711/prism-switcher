@@ -2,7 +2,7 @@
 // @id              prism-switcher
 // @name            Prism Switcher
 // @description     A native, customizable Alt+Tab switcher
-// @version         0.3.0
+// @version         0.3.1
 // @author          Gourav
 // @include         explorer.exe
 // @architecture    amd64
@@ -119,6 +119,7 @@ constexpr UINT kNavigate = WM_APP + 3;
 constexpr UINT kCommit = WM_APP + 4;
 constexpr UINT kCancel = WM_APP + 5;
 constexpr UINT kSettingsChanged = WM_APP + 6;
+constexpr UINT kShellHotkey = WM_APP + 7;
 constexpr ULONG_PTR kAltMenuInputTag = 0x50726973;
 constexpr UINT_PTR kSessionTimer = 1;
 constexpr UINT_PTR kRestoreTimer = 2;
@@ -377,16 +378,151 @@ struct Runtime {
     HANDLE stop = nullptr;
     HANDLE uiThread = nullptr;
     std::atomic<HWND> window{nullptr};
+    std::atomic<HWND> focusProxy{nullptr};
     std::atomic<UINT_PTR> inputSession{0};
     std::atomic<UINT_PTR> pendingBegin{0};
+    std::atomic<UINT_PTR> nextSession{0};
     std::atomic<DWORD> keyEpoch{0};
     std::atomic<bool> accepting{false};
+    std::atomic<bool> keyboardReady{false};
+
+    UINT_PTR NewSession() {
+        const auto id = nextSession.fetch_add(1) + 1;
+        return id ? id : nextSession.fetch_add(1) + 1;
+    }
 };
 
 Runtime* g_runtime = nullptr;
 
+DWORD IntegrityLevel(HANDLE process) {
+    HANDLE token = nullptr;
+    if (!OpenProcessToken(process, TOKEN_QUERY, &token)) {
+        return 0;
+    }
+    alignas(TOKEN_MANDATORY_LABEL)
+        BYTE buffer[sizeof(TOKEN_MANDATORY_LABEL) + SECURITY_MAX_SID_SIZE];
+    DWORD written = 0;
+    DWORD level = 0;
+    if (GetTokenInformation(token, TokenIntegrityLevel, buffer, sizeof(buffer), &written)) {
+        const PSID sid = reinterpret_cast<const TOKEN_MANDATORY_LABEL*>(buffer)->Label.Sid;
+        level = *GetSidSubAuthority(sid, *GetSidSubAuthorityCount(sid) - 1);
+    }
+    CloseHandle(token);
+    return level;
+}
+
+bool HasHigherIntegrity(HWND window) {
+    const auto id = WindowId::Read(window);
+    if (!id || id.process == GetCurrentProcessId()) {
+        return false;
+    }
+    static const DWORD ownLevel = IntegrityLevel(GetCurrentProcess());
+    if (!ownLevel) {
+        return false;
+    }
+    const HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, id.process);
+    if (!process) {
+        return GetLastError() == ERROR_ACCESS_DENIED;
+    }
+    const DWORD level = IntegrityLevel(process);
+    CloseHandle(process);
+    return !level || level > ownLevel;
+}
+
+class ShellHotkeys {
+public:
+    void Install(Runtime& runtime) {
+        if (hook_ || !runtime.focusProxy.load()) {
+            return;
+        }
+        // Windows 10 names the host window instead of its message thread.
+        for (PCWSTR name : {L"ApplicationManager_DesktopShellWindow",
+                            L"ApplicationManager_ImmersiveShellWindow"}) {
+            const auto shell = WindowId::Read(FindWindowW(name, nullptr));
+            if (!shell || shell.process != GetCurrentProcessId()) {
+                continue;
+            }
+            route_.store(&runtime);
+            hook_ = SetWindowsHookExW(WH_GETMESSAGE, GetMessageHook, nullptr, shell.thread);
+            if (hook_) {
+                shell_ = shell;
+                Wh_Log(L"Prism shell hotkey fallback installed on thread %lu", shell.thread);
+                return;
+            }
+            route_.store(nullptr);
+            Wh_Log(L"Prism shell hotkey hook failed (%lu)", GetLastError());
+        }
+    }
+
+    void Stop() {
+        route_.store(nullptr);
+        if (!hook_) {
+            return;
+        }
+        if (!UnhookWindowsHookEx(std::exchange(hook_, nullptr))) {
+            Wh_Log(L"Prism shell hotkey hook removal failed (%lu)", GetLastError());
+        }
+        // Let the shell thread leave any already dispatched hook callback.
+        if (shell_.Exists()) {
+            DWORD_PTR result = 0;
+            SendMessageTimeoutW(shell_.hwnd, WM_NULL, 0, 0, SMTO_ABORTIFHUNG | SMTO_BLOCK,
+                                250, &result);
+        }
+        for (auto count = callbacks_.load(); count; count = callbacks_.load()) {
+            callbacks_.wait(count);
+        }
+    }
+
+    static bool Forward(Runtime& runtime, const MSG& message) {
+        const UINT modifiers = LOWORD(message.lParam);
+        if (message.message != WM_HOTKEY || HIWORD(message.lParam) != VK_TAB ||
+            (modifiers != MOD_ALT && modifiers != (MOD_ALT | MOD_SHIFT)) ||
+            !runtime.accepting.load() || !runtime.keyboardReady.load() ||
+            runtime.pendingBegin.load()) {
+            return false;
+        }
+        const HWND proxy = runtime.focusProxy.load();
+        const HWND target = runtime.window.load();
+        const HWND origin = GetForegroundWindow();
+        if (!proxy || !target || !origin) {
+            return false;
+        }
+        if (origin == proxy) {
+            if (!runtime.inputSession.load()) {
+                return false;
+            }
+        } else if (runtime.inputSession.load() || !HasHigherIntegrity(origin) ||
+                   !AllowSetForegroundWindow(GetCurrentProcessId())) {
+            return false;
+        }
+        return PostMessageW(target, kShellHotkey, (modifiers & MOD_SHIFT) != 0,
+                            reinterpret_cast<LPARAM>(origin)) != FALSE;
+    }
+
+private:
+    static LRESULT CALLBACK GetMessageHook(int code, WPARAM mode, LPARAM param) {
+        callbacks_.fetch_add(1);
+        if (code == HC_ACTION && mode == PM_REMOVE && param) {
+            auto& message = *reinterpret_cast<MSG*>(param);
+            if (auto* runtime = route_.load(); runtime && Forward(*runtime, message)) {
+                message.message = WM_NULL;
+            }
+        }
+        const auto result = CallNextHookEx(nullptr, code, mode, param);
+        if (callbacks_.fetch_sub(1) == 1) {
+            callbacks_.notify_all();
+        }
+        return result;
+    }
+
+    static inline std::atomic<Runtime*> route_{nullptr};
+    static inline std::atomic<unsigned> callbacks_{0};
+    WindowId shell_;
+    HHOOK hook_ = nullptr;
+};
+
 void PumpMessages(HANDLE stop) {
-    for (;;) {
+    while (WaitForSingleObject(stop, 0) == WAIT_TIMEOUT) {
         if (MsgWaitForMultipleObjectsEx(1, &stop, INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE) !=
             WAIT_OBJECT_0 + 1) {
             return;
@@ -421,8 +557,10 @@ public:
         DWORD result = ERROR_SUCCESS;
         HHOOK hook = SetWindowsHookExW(WH_KEYBOARD_LL, Hook, runtime.module, 0);
         if (hook) {
+            runtime.keyboardReady.store(true);
             Wh_Log(L"Prism keyboard hook installed");
             PumpMessages(runtime.stop);
+            runtime.keyboardReady.store(false);
             if (!UnhookWindowsHookEx(hook)) {
                 result = GetLastError();
                 Wh_Log(L"Prism keyboard hook removal failed (%lu)", result);
@@ -471,7 +609,7 @@ public:
         if (!pressed) {
             if (alt && session) {
                 const int otherAlt = key == VK_LMENU ? VK_RMENU : VK_LMENU;
-                if (!down_[otherAlt] || !KeyDown(otherAlt)) {
+                if (!KeyDown(otherAlt)) {
                     End(kCommit);
                 }
             }
@@ -508,13 +646,15 @@ public:
                 ShellProcess() != GetCurrentProcessId()) {
                 return false;
             }
-            if (++nextSession_ == 0) {
-                ++nextSession_;
+            const HWND foreground = GetForegroundWindow();
+            if (foreground && foreground == runtime_.focusProxy.load()) {
+                return false;
             }
-            runtime_.inputSession.store(nextSession_);
-            runtime_.pendingBegin.store(nextSession_);
+            const auto id = runtime_.NewSession();
+            runtime_.inputSession.store(id);
+            runtime_.pendingBegin.store(id);
             const UINT command = KeyDown(VK_SHIFT) ? kBeginBackward : kBeginForward;
-            if (Post(command, nextSession_, reinterpret_cast<LPARAM>(GetForegroundWindow()))) {
+            if (Post(command, id, reinterpret_cast<LPARAM>(foreground))) {
                 swallowed_[key] = true;
                 return true;
             }
@@ -583,7 +723,6 @@ private:
 
     static inline Keyboard* current_ = nullptr;
     Runtime& runtime_;
-    UINT_PTR nextSession_ = 0;
     std::array<bool, 256> down_{};
     std::array<bool, 256> swallowed_{};
 };
@@ -1419,6 +1558,7 @@ struct Session {
     std::vector<WindowId> windows;
     int selected = 0;
     ULONGLONG began = 0;
+    bool shellHotkey = false;
 };
 
 struct Restore {
@@ -1435,6 +1575,7 @@ public:
 
     ~Switcher() {
         runtime_.accepting.store(false);
+        shellHotkeys_.Stop();
         SetEvent(runtime_.stop);
         if (keyboardThread_) {
             WaitForSingleObject(keyboardThread_, INFINITE);
@@ -1447,6 +1588,10 @@ public:
         EndSession();
         ClearRestore();
         runtime_.window.store(nullptr);
+        runtime_.focusProxy.store(nullptr);
+        if (focusProxy_) {
+            DestroyWindow(focusProxy_);
+        }
         if (sessionNotifications_) {
             WTSUnRegisterSessionNotification(window_);
         }
@@ -1516,6 +1661,17 @@ private:
             return false;
         }
         sessionNotifications_ = WTSRegisterSessionNotification(window_, NOTIFY_FOR_THIS_SESSION) != FALSE;
+        // The native hotkey lets us take keyboard focus for this gesture.
+        // Keep that focus separate from the delayed visual overlay.
+        focusProxy_ = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED |
+                                         WS_EX_TRANSPARENT,
+                                     L"Static", L"", WS_POPUP, 0, 0, 1, 1,
+                                     nullptr, nullptr, runtime_.module, nullptr);
+        if (focusProxy_ && !SetLayeredWindowAttributes(focusProxy_, 0, 0, LWA_ALPHA)) {
+            DestroyWindow(focusProxy_);
+            focusProxy_ = nullptr;
+        }
+        runtime_.focusProxy.store(focusProxy_);
         runtime_.window.store(window_);
         settings_ = ReadSettings();
         catalog_.Record(GetForegroundWindow());
@@ -1524,15 +1680,18 @@ private:
     }
 
     void StartInput() {
-        if (keyboardThread_ || failed_ || ShellProcess() != GetCurrentProcessId()) {
+        if (failed_ || ShellProcess() != GetCurrentProcessId()) {
             return;
         }
-        keyboardThread_ = CreateThread(nullptr, 0, Keyboard::Run, &runtime_, 0, nullptr);
         if (!keyboardThread_) {
-            Wh_Log(L"Prism could not start the input thread (%lu)", GetLastError());
-            return;
+            keyboardThread_ = CreateThread(nullptr, 0, Keyboard::Run, &runtime_, 0, nullptr);
+            if (!keyboardThread_) {
+                Wh_Log(L"Prism could not start the input thread (%lu)", GetLastError());
+                return;
+            }
+            runtime_.accepting.store(!suspended_);
         }
-        runtime_.accepting.store(!suspended_);
+        shellHotkeys_.Install(runtime_);
     }
 
     static void CALLBACK ForegroundEvent(HWINEVENTHOOK, DWORD, HWND hwnd, LONG object,
@@ -1593,6 +1752,9 @@ private:
                     Begin(wParam, reinterpret_cast<HWND>(lParam), message == kBeginBackward);
                     runtime_.pendingBegin.store(0);
                 }
+                return 0;
+            case kShellHotkey:
+                BeginShellSession(reinterpret_cast<HWND>(lParam), wParam != 0);
                 return 0;
             case kNavigate:
                 if (session_.id == wParam) {
@@ -1710,22 +1872,73 @@ private:
         return DefWindowProcW(hwnd, message, wParam, lParam);
     }
 
-    void Begin(UINT_PTR id, HWND origin, bool backward) {
+    void BeginShellSession(HWND origin, bool backward) {
+        if (!runtime_.accepting.load() || !focusProxy_ || !origin) {
+            return;
+        }
+        if (session_.shellHotkey && runtime_.inputSession.load() == session_.id &&
+            GetForegroundWindow() == focusProxy_) {
+            if (origin == focusProxy_ || origin == focusOrigin_.hwnd) {
+                Move(backward ? Direction::Previous : Direction::Next);
+            }
+            return;
+        }
+        if (GetForegroundWindow() == origin && origin != focusProxy_ &&
+            !runtime_.pendingBegin.load() && !runtime_.inputSession.load()) {
+            Begin(runtime_.NewSession(), origin, backward, true);
+        }
+    }
+
+    bool TakeFocus(HWND origin) {
+        focusOrigin_ = WindowId::Read(origin);
+        if (!focusOrigin_ || GetForegroundWindow() != origin) {
+            focusOrigin_ = {};
+            return false;
+        }
+        ShowWindow(focusProxy_, SW_SHOWNOACTIVATE);
+        if (SetForegroundWindow(focusProxy_) && GetForegroundWindow() == focusProxy_) {
+            return true;
+        }
+        ReleaseFocus();
+        Wh_Log(L"Prism could not take keyboard focus from the shell hotkey");
+        return false;
+    }
+
+    void ReleaseFocus() {
+        const auto origin = std::exchange(focusOrigin_, WindowId{});
+        if (origin) {
+            if (GetForegroundWindow() == focusProxy_ && origin.Exists()) {
+                SetForegroundWindow(origin.hwnd);
+            }
+            ShowWindow(focusProxy_, SW_HIDE);
+        }
+    }
+
+    void Begin(UINT_PTR id, HWND origin, bool backward, bool shellHotkey = false) {
         if (!runtime_.accepting.load()) {
             return;
         }
         EndSession();
         ClearRestore();
+        if (shellHotkey) {
+            if (!TakeFocus(origin)) {
+                return;
+            }
+            runtime_.inputSession.store(id);
+        }
 
         session_.id = id;
         session_.origin = origin;
         session_.originTask = TaskWindow(origin);
         session_.began = GetTickCount64();
+        session_.shellHotkey = shellHotkey;
         if (!OriginStillFocused()) {
             EndSession();
             return;
         }
-        MaskBareAltRelease();
+        if (!shellHotkey) {
+            MaskBareAltRelease();
+        }
         session_.monitor = ChooseMonitor(settings_.monitor, origin);
         catalog_.Record(origin);
         session_.windows = catalog_.Collect(settings_.monitorOnly ? session_.monitor : nullptr);
@@ -1741,6 +1954,11 @@ private:
         } else {
             session_.selected = static_cast<int>(active - session_.windows.begin());
             Move(backward ? Direction::Previous : Direction::Next);
+        }
+        // A quick tap can release Alt before the focus transfer completes.
+        if (shellHotkey && runtime_.inputSession.load() == id && !KeyDown(VK_MENU)) {
+            Commit();
+            return;
         }
         if (!SetTimer(window_, kSessionTimer, kSessionInterval, nullptr)) {
             FailOpen();
@@ -1761,6 +1979,9 @@ private:
 
     bool OriginStillFocused() const {
         const HWND foreground = GetForegroundWindow();
+        if (session_.shellHotkey) {
+            return foreground == focusProxy_;
+        }
         return foreground == session_.origin ||
                (session_.originTask && TaskWindow(foreground) == session_.originTask);
     }
@@ -1782,8 +2003,14 @@ private:
     }
 
     void CheckSession() {
-        if (runtime_.inputSession.load() != session_.id || !KeyDown(VK_MENU) || !OriginStillFocused()) {
+        if (runtime_.inputSession.load() != session_.id || !OriginStillFocused()) {
             EndSession();
+        } else if (!KeyDown(VK_MENU)) {
+            if (session_.shellHotkey) {
+                Commit();
+            } else {
+                EndSession();
+            }
         } else if (visible_ && overlay_.MarkClosed(session_.windows)) {
             InvalidateRect(window_, nullptr, FALSE);
         }
@@ -1941,7 +2168,7 @@ private:
         }
     }
 
-    void EndSession() {
+    void EndSession(bool keepFocus = false) {
         if (!session_.id) {
             return;
         }
@@ -1964,14 +2191,18 @@ private:
         wheelDelta_ = 0;
         overlay_.Clear();
         session_ = {};
+        if (!keepFocus) {
+            ReleaseFocus();
+        }
     }
 
     void Commit() {
         const WindowId chosen = session_.windows[session_.selected];
         const HWND origin = GetForegroundWindow();
-        const bool valid = OriginStillFocused() && chosen.Exists() && IsTaskSurface(chosen.hwnd);
-        EndSession();
-        if (!valid || TaskWindow(origin) == chosen.hwnd) {
+        const bool switching = OriginStillFocused() && chosen.hwnd != session_.originTask &&
+                               chosen.Exists() && IsTaskSurface(chosen.hwnd);
+        EndSession(switching);
+        if (!switching) {
             return;
         }
 
@@ -2034,6 +2265,7 @@ private:
         if (restore_.window) {
             KillTimer(window_, kRestoreTimer);
             restore_ = {};
+            ReleaseFocus();
         }
     }
 
@@ -2044,7 +2276,10 @@ private:
     Session session_;
     Restore restore_;
     Overlay overlay_;
+    ShellHotkeys shellHotkeys_;
     HWND window_ = nullptr;
+    HWND focusProxy_ = nullptr;
+    WindowId focusOrigin_;
     HANDLE keyboardThread_ = nullptr;
     HWINEVENTHOOK foregroundHook_ = nullptr;
     UINT taskbarCreated_ = 0;
