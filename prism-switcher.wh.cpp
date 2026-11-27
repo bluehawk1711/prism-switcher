@@ -2,15 +2,39 @@
 // @id              prism-switcher
 // @name            Prism Switcher
 // @description     A native, customizable Alt+Tab switcher
-// @version         0.1.0
+// @version         0.2.0
 // @author          Gourav
 // @include         explorer.exe
 // @architecture    amd64
-// @compilerOptions -ldwmapi -lwtsapi32
+// @compilerOptions -ld2d1 -ldwrite -ldwmapi -lwtsapi32 -lwindowscodecs -lole32 -luuid -lgdi32 -ladvapi32
 // ==/WindhawkMod==
 
 // ==WindhawkModSettings==
 /*
+- theme: system
+  $name: Theme
+  $options:
+  - system: Follow Windows
+  - dark: Dark
+  - light: Light
+- accent: "system"
+  $name: Accent color
+  $description: Use system or enter a hexadecimal color such as "#7AB2FF".
+- scale: 100
+  $name: Interface scale (%)
+  $description: 75 to 150, relative to the selected monitor's DPI.
+- columns: 4
+  $name: Maximum columns
+  $description: 1 to 6. Prism fits fewer cards on narrow monitors.
+- rows: 2
+  $name: Maximum rows
+  $description: 1 to 3. Additional windows appear on subsequent pages.
+- cornerRadius: 20
+  $name: Panel corner radius (DIP)
+  $description: 0 to 28.
+- holdDelay: 150
+  $name: Overlay hold delay (ms)
+  $description: 0 to 500. Releasing Alt before this delay switches windows immediately.
 - monitor: foreground
   $name: Overlay monitor
   $options:
@@ -29,14 +53,22 @@
 // ==/WindhawkModSettings==
 
 #include <windows.h>
+#include <windowsx.h>
+#include <d2d1.h>
+#include <dwrite.h>
 #include <dwmapi.h>
+#include <wincodec.h>
+#include <wrl/client.h>
 #include <wtsapi32.h>
 
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cmath>
+#include <cwctype>
 #include <deque>
 #include <new>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -51,15 +83,25 @@ constexpr UINT kCancel = WM_APP + 5;
 constexpr UINT kSettingsChanged = WM_APP + 6;
 constexpr UINT_PTR kSessionTimer = 1;
 constexpr UINT_PTR kRestoreTimer = 2;
+constexpr UINT_PTR kShowTimer = 3;
+constexpr UINT_PTR kDetailsTimer = 4;
 constexpr UINT kSessionInterval = 125;
 constexpr UINT kRestoreInterval = 35;
 constexpr ULONGLONG kRestoreBudget = 250;
 
 enum class MonitorChoice { Foreground, Cursor, Primary };
 enum class Direction { Next, Previous, Up, Down };
+enum class ThemeChoice { System, Dark, Light };
 
 struct Settings {
     MonitorChoice monitor = MonitorChoice::Foreground;
+    ThemeChoice theme = ThemeChoice::System;
+    DWORD accent = 0xFFFFFFFF;
+    int scale = 100;
+    int columns = 4;
+    int rows = 2;
+    int cornerRadius = 20;
+    int holdDelay = 150;
     bool monitorOnly = false;
     bool diagnostics = false;
 };
@@ -74,6 +116,33 @@ bool StringSettingEquals(PCWSTR key, std::wstring_view value) {
     return equal;
 }
 
+DWORD ReadAccentSetting() {
+    const PCWSTR setting = Wh_GetStringSetting(L"accent");
+    std::wstring_view value(setting ? setting : L"");
+    if (value.starts_with(L"#")) {
+        value.remove_prefix(1);
+    }
+    DWORD result = 0xFFFFFFFF;
+    if (value.size() == 6) {
+        result = 0;
+        for (wchar_t character : value) {
+            character = static_cast<wchar_t>(std::towlower(character));
+            if (character >= L'0' && character <= L'9') {
+                result = (result << 4) | static_cast<DWORD>(character - L'0');
+            } else if (character >= L'a' && character <= L'f') {
+                result = (result << 4) | static_cast<DWORD>(character - L'a' + 10);
+            } else {
+                result = 0xFFFFFFFF;
+                break;
+            }
+        }
+    }
+    if (setting) {
+        Wh_FreeStringSetting(setting);
+    }
+    return result;
+}
+
 Settings ReadSettings() {
     Settings settings;
     if (StringSettingEquals(L"monitor", L"cursor")) {
@@ -82,6 +151,17 @@ Settings ReadSettings() {
         settings.monitor = MonitorChoice::Primary;
     }
     settings.monitorOnly = StringSettingEquals(L"scope", L"current");
+    if (StringSettingEquals(L"theme", L"dark")) {
+        settings.theme = ThemeChoice::Dark;
+    } else if (StringSettingEquals(L"theme", L"light")) {
+        settings.theme = ThemeChoice::Light;
+    }
+    settings.accent = ReadAccentSetting();
+    settings.scale = std::clamp(Wh_GetIntSetting(L"scale"), 75, 150);
+    settings.columns = std::clamp(Wh_GetIntSetting(L"columns"), 1, 6);
+    settings.rows = std::clamp(Wh_GetIntSetting(L"rows"), 1, 3);
+    settings.cornerRadius = std::clamp(Wh_GetIntSetting(L"cornerRadius"), 0, 28);
+    settings.holdDelay = std::clamp(Wh_GetIntSetting(L"holdDelay"), 0, 500);
     settings.diagnostics = Wh_GetIntSetting(L"diagnostics") != 0;
     return settings;
 }
@@ -443,6 +523,590 @@ private:
     std::array<bool, 256> swallowed_{};
 };
 
+
+using Microsoft::WRL::ComPtr;
+
+class PerMonitorDpi {
+public:
+    PerMonitorDpi() {
+        set_ = reinterpret_cast<SetContext>(
+            GetProcAddress(GetModuleHandleW(L"user32.dll"), "SetThreadDpiAwarenessContext"));
+        if (set_) {
+            previous_ = set_(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            if (!previous_) {
+                previous_ = set_(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE);
+            }
+        }
+    }
+
+    ~PerMonitorDpi() {
+        if (previous_) {
+            set_(previous_);
+        }
+    }
+
+private:
+    using SetContext = DPI_AWARENESS_CONTEXT(WINAPI*)(DPI_AWARENESS_CONTEXT);
+    SetContext set_ = nullptr;
+    DPI_AWARENESS_CONTEXT previous_ = nullptr;
+};
+
+UINT WindowDpi(HWND window) {
+    using GetDpi = UINT(WINAPI*)(HWND);
+    static const auto get = reinterpret_cast<GetDpi>(
+        GetProcAddress(GetModuleHandleW(L"user32.dll"), "GetDpiForWindow"));
+    if (get) {
+        if (const UINT dpi = get(window)) {
+            return dpi;
+        }
+    }
+    HDC screen = GetDC(nullptr);
+    const int dpi = screen ? GetDeviceCaps(screen, LOGPIXELSX) : 96;
+    if (screen) {
+        ReleaseDC(nullptr, screen);
+    }
+    return dpi > 0 ? static_cast<UINT>(dpi) : 96;
+}
+
+DWORD PersonalizationValue(PCWSTR name, DWORD fallback) {
+    DWORD value = fallback;
+    DWORD bytes = sizeof(value);
+    if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+                     name, RRF_RT_REG_DWORD, nullptr, &value, &bytes) != ERROR_SUCCESS) {
+        return fallback;
+    }
+    return value;
+}
+
+D2D1_COLOR_F SystemColor(int index) {
+    const COLORREF color = GetSysColor(index);
+    return D2D1::ColorF(GetRValue(color) / 255.0f, GetGValue(color) / 255.0f, GetBValue(color) / 255.0f);
+}
+
+D2D1_COLOR_F Mix(D2D1_COLOR_F base, D2D1_COLOR_F tint, float amount) {
+    return D2D1::ColorF(
+        std::lerp(base.r, tint.r, amount), std::lerp(base.g, tint.g, amount),
+        std::lerp(base.b, tint.b, amount), std::lerp(base.a, tint.a, amount));
+}
+
+struct Palette {
+    D2D1_COLOR_F surface;
+    D2D1_COLOR_F card;
+    D2D1_COLOR_F preview;
+    D2D1_COLOR_F line;
+    D2D1_COLOR_F text;
+    D2D1_COLOR_F muted;
+    D2D1_COLOR_F accent;
+    bool dark;
+    bool highContrast;
+
+    static Palette Read(const Settings& settings) {
+        HIGHCONTRASTW contrast{};
+        contrast.cbSize = sizeof(contrast);
+        if (SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof(contrast), &contrast, 0) &&
+            (contrast.dwFlags & HCF_HIGHCONTRASTON)) {
+            return {SystemColor(COLOR_WINDOW), SystemColor(COLOR_WINDOW), SystemColor(COLOR_WINDOW),
+                    SystemColor(COLOR_WINDOWTEXT), SystemColor(COLOR_WINDOWTEXT),
+                    SystemColor(COLOR_WINDOWTEXT), SystemColor(COLOR_HIGHLIGHT), false, true};
+        }
+        const bool dark = settings.theme == ThemeChoice::Dark ||
+            (settings.theme == ThemeChoice::System && PersonalizationValue(L"AppsUseLightTheme", 1) == 0);
+        Palette palette = dark ?
+            Palette{D2D1::ColorF(0x1B1D24), D2D1::ColorF(0x272A33), D2D1::ColorF(0x191B22),
+                    D2D1::ColorF(0x404550), D2D1::ColorF(0xF2F4F8), D2D1::ColorF(0xADB5C4),
+                    D2D1::ColorF(0x96BCFF), true, false} :
+            Palette{D2D1::ColorF(0xF3F5F8), D2D1::ColorF(0xFBFCFE), D2D1::ColorF(0xE6EAF0),
+                    D2D1::ColorF(0xC5CBD5), D2D1::ColorF(0x202633), D2D1::ColorF(0x525F71),
+                    D2D1::ColorF(0x255CA8), false, false};
+
+        DWORD accent = settings.accent;
+        if (accent == 0xFFFFFFFF) {
+            BOOL opaque = FALSE;
+            DWORD system = 0;
+            if (SUCCEEDED(DwmGetColorizationColor(&system, &opaque))) {
+                accent = system & 0xFFFFFF;
+            }
+        }
+        if (accent != 0xFFFFFFFF) {
+            palette.accent = D2D1::ColorF(accent);
+            const bool lowContrast = std::abs((palette.accent.r - palette.card.r) * 0.21f +
+                (palette.accent.g - palette.card.g) * 0.72f +
+                (palette.accent.b - palette.card.b) * 0.07f) < 0.34f;
+            if (lowContrast) {
+                palette.accent = Mix(palette.accent, palette.text, 0.45f);
+            }
+        }
+        return palette;
+    }
+};
+
+struct Layout {
+    static constexpr float padding = 16;
+    static constexpr float gap = 10;
+    static constexpr float header = 51;
+    static constexpr float footer = 38;
+
+    RECT bounds{};
+    float scale = 1;
+    float width = 0;
+    float height = 0;
+    float cardWidth = 0;
+    float cardHeight = 0;
+    float radius = 0;
+    int columns = 1;
+    int rows = 1;
+    bool previews = true;
+
+    int Capacity() const { return columns * rows; }
+    int PixelWidth() const { return bounds.right - bounds.left; }
+    int PixelHeight() const { return bounds.bottom - bounds.top; }
+
+    static Layout Measure(const RECT& work, float preferredScale, int count, const Settings& settings) {
+        constexpr float preferredWidth = 186;
+        Layout layout;
+        layout.cardHeight = layout.previews ? 148.0f : 54.0f;
+        const float width = static_cast<float>(work.right - work.left);
+        const float height = static_cast<float>(work.bottom - work.top);
+        const float margin = std::min({preferredScale * 20.0f, width * 0.07f, height * 0.07f});
+        const float availableW = width - 2 * margin;
+        const float availableH = height - 2 * margin;
+        layout.scale = std::min({preferredScale, availableW / (2 * padding + 150),
+                                availableH / (header + footer + layout.cardHeight)});
+        const float usableW = availableW / layout.scale;
+        const float usableH = availableH / layout.scale;
+        layout.columns = std::min(count, std::clamp(
+            static_cast<int>((usableW - 2 * padding + gap) / (preferredWidth + gap)), 1, settings.columns));
+        layout.rows = std::min((count + layout.columns - 1) / layout.columns,
+            std::clamp(static_cast<int>((usableH - header - footer + gap) / (layout.cardHeight + gap)),
+                       1, settings.rows));
+        layout.cardWidth = std::min(preferredWidth,
+            (usableW - 2 * padding - gap * (layout.columns - 1)) / layout.columns);
+        layout.width = 2 * padding + layout.columns * layout.cardWidth + (layout.columns - 1) * gap;
+        layout.height = header + footer + layout.rows * layout.cardHeight + (layout.rows - 1) * gap;
+        layout.radius = static_cast<float>(settings.cornerRadius);
+
+        const int w = static_cast<int>(std::ceil(layout.width * layout.scale));
+        const int h = static_cast<int>(std::ceil(layout.height * layout.scale));
+        const int left = work.left + (static_cast<int>(width) - w) / 2;
+        const int top = work.top + (static_cast<int>(height) - h) / 2;
+        layout.bounds = {left, top, left + w, top + h};
+        return layout;
+    }
+
+    D2D1_RECT_F Card(int slot) const {
+        const float x = padding + (slot % columns) * (cardWidth + gap);
+        const float y = header + (slot / columns) * (cardHeight + gap);
+        return D2D1::RectF(x, y, x + cardWidth, y + cardHeight);
+    }
+
+    D2D1_RECT_F Preview(int slot) const {
+        const auto card = Card(slot);
+        return D2D1::RectF(card.left + 7, card.top + 7, card.right - 7, card.bottom - 36);
+    }
+};
+
+HWND HostedAppWindow(HWND hwnd) {
+    wchar_t name[64]{};
+    if (GetClassNameW(hwnd, name, ARRAYSIZE(name)) &&
+        std::wstring_view(name) == L"ApplicationFrameWindow") {
+        return FindWindowExW(hwnd, nullptr, L"Windows.UI.Core.CoreWindow", nullptr);
+    }
+    return nullptr;
+}
+
+std::wstring WindowTitle(WindowId id) {
+    wchar_t title[512]{};
+    if (id.process == GetCurrentProcessId()) {
+        DWORD_PTR copied = 0;
+        SendMessageTimeoutW(id.hwnd, WM_GETTEXT, ARRAYSIZE(title), reinterpret_cast<LPARAM>(title),
+                            SMTO_BLOCK | SMTO_ABORTIFHUNG | SMTO_ERRORONEXIT, 16, &copied);
+    } else {
+        GetWindowTextW(id.hwnd, title, ARRAYSIZE(title));
+    }
+    std::wstring result(title);
+    std::replace_if(result.begin(), result.end(),
+        [](wchar_t ch) { return ch == L'\r' || ch == L'\n' || ch == L'\t'; }, L' ');
+    const auto first = result.find_first_not_of(L' ');
+    if (first != std::wstring::npos) {
+        return result.substr(first, result.find_last_not_of(L' ') - first + 1);
+    }
+
+    if (const auto hosted = WindowId::Read(HostedAppWindow(id.hwnd))) {
+        id = hosted;
+    }
+    if (HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, id.process)) {
+        wchar_t path[1024]{};
+        DWORD length = ARRAYSIZE(path);
+        const BOOL resolved = QueryFullProcessImageNameW(process, 0, path, &length);
+        CloseHandle(process);
+        if (resolved && length) {
+            std::wstring_view name(path, length);
+            const auto separator = name.find_last_of(L"\\/");
+            if (separator != std::wstring_view::npos) {
+                name.remove_prefix(separator + 1);
+            }
+            if (name.ends_with(L".exe") || name.ends_with(L".EXE")) {
+                name.remove_suffix(4);
+            }
+            return std::wstring(name);
+        }
+    }
+    return L"Untitled window";
+}
+
+HICON ReadWindowIcon(HWND hwnd, UINT dpi) {
+    DWORD_PTR icon = 0;
+    for (const WPARAM size : {ICON_BIG, ICON_SMALL2}) {
+        if (!SendMessageTimeoutW(hwnd, WM_GETICON, size, dpi,
+                                 SMTO_BLOCK | SMTO_ABORTIFHUNG | SMTO_ERRORONEXIT, 16, &icon)) {
+            break;
+        }
+        if (icon) {
+            return reinterpret_cast<HICON>(icon);
+        }
+    }
+    return nullptr;
+}
+
+struct Tile {
+    int index = 0;
+    std::wstring title;
+    ComPtr<ID2D1Bitmap> icon;
+};
+
+class Overlay {
+public:
+    bool Initialize(HWND window) {
+        window_ = window;
+        if (FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, factory_.GetAddressOf())) ||
+            FAILED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
+                                       reinterpret_cast<IUnknown**>(write_.GetAddressOf())))) {
+            return false;
+        }
+        CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+                         IID_PPV_ARGS(imaging_.GetAddressOf()));
+        return MakeFormat(17, DWRITE_FONT_WEIGHT_SEMI_BOLD, heading_) &&
+               MakeFormat(13, DWRITE_FONT_WEIGHT_SEMI_BOLD, label_) &&
+               MakeFormat(11, DWRITE_FONT_WEIGHT_NORMAL, detail_) &&
+               MakeFormat(11, DWRITE_FONT_WEIGHT_NORMAL, count_, DWRITE_TEXT_ALIGNMENT_TRAILING) &&
+               EnsureTarget();
+    }
+
+    bool Configure(HMONITOR monitor, int total, const Settings& settings) {
+        MONITORINFO info{};
+        info.cbSize = sizeof(info);
+        if (!GetMonitorInfoW(monitor, &info)) {
+            return false;
+        }
+        const auto& work = info.rcWork;
+        const int width = work.right - work.left;
+        const int height = work.bottom - work.top;
+        if (width <= 0 || height <= 0 ||
+            !SetWindowPos(window_, nullptr, work.left + width / 2, work.top + height / 2,
+                          1, 1, SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER)) {
+            return false;
+        }
+
+        dpi_ = WindowDpi(window_);
+        layout_ = Layout::Measure(work, dpi_ / 96.0f * settings.scale / 100.0f, total, settings);
+        palette_ = Palette::Read(settings);
+        const auto bounds = layout_.bounds;
+        if (!SetWindowPos(window_, HWND_TOPMOST, bounds.left, bounds.top, layout_.PixelWidth(),
+                          layout_.PixelHeight(), SWP_NOACTIVATE | SWP_NOOWNERZORDER)) {
+            return false;
+        }
+        const int radius = static_cast<int>(std::lround(layout_.radius * layout_.scale));
+        HRGN region = radius ? CreateRoundRectRgn(0, 0, layout_.PixelWidth() + 1,
+            layout_.PixelHeight() + 1, radius * 2, radius * 2) : nullptr;
+        if (!SetWindowRgn(window_, region, FALSE) && region) {
+            DeleteObject(region);
+        }
+        return EnsureTarget();
+    }
+
+    const Layout& Grid() const { return layout_; }
+    int PageStart() const { return tiles_.empty() ? -1 : tiles_.front().index; }
+
+    void SetPage(int selected, int total) {
+        tiles_.clear();
+        loaded_ = 0;
+        const int capacity = layout_.Capacity();
+        const int start = selected / capacity * capacity;
+        const int end = std::min(total, start + capacity);
+        tiles_.reserve(static_cast<size_t>(end - start));
+        for (int index = start; index < end; ++index) {
+            Tile tile{};
+            tile.index = index;
+            tiles_.push_back(std::move(tile));
+        }
+    }
+
+    bool LoadDetail(const std::vector<WindowId>& windows, int selected) {
+        if (loaded_ >= tiles_.size()) {
+            return false;
+        }
+        // Resolve the highlighted title first, then fill the rest of the page.
+        auto next = std::find_if(tiles_.begin(), tiles_.end(),
+            [&](const Tile& tile) { return tile.title.empty() && tile.index == selected; });
+        if (next == tiles_.end()) {
+            next = std::find_if(tiles_.begin(), tiles_.end(),
+                [](const Tile& tile) { return tile.title.empty(); });
+        }
+        if (next == tiles_.end()) {
+            return false;
+        }
+        const WindowId id = windows[next->index];
+        next->title = id.Exists() ? WindowTitle(id) : L"Window closed";
+        if (id.Exists()) {
+            next->icon = IconFor(id);
+        }
+        ++loaded_;
+        return loaded_ < tiles_.size();
+    }
+
+    int HitTest(int x, int y) const {
+        const float left = x / layout_.scale;
+        const float top = y / layout_.scale;
+        for (size_t slot = 0; slot < tiles_.size(); ++slot) {
+            const auto rect = layout_.Card(static_cast<int>(slot));
+            if (left >= rect.left && left < rect.right && top >= rect.top && top < rect.bottom) {
+                return tiles_[slot].index;
+            }
+        }
+        return -1;
+    }
+
+    void Clear() {
+        tiles_.clear();
+        loaded_ = 0;
+    }
+
+    bool HasPendingDetails() const { return loaded_ < tiles_.size(); }
+
+    void Detach() {
+        Clear();
+        ResetTarget();
+        window_ = nullptr;
+    }
+
+    bool Draw(int selected, int hover, int total) {
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            if (!EnsureTarget()) {
+                ResetTarget();
+                continue;
+            }
+            target_->BeginDraw();
+            target_->SetTransform(D2D1::Matrix3x2F::Scale(layout_.scale, layout_.scale));
+            target_->Clear(palette_.surface);
+            DrawPanel(selected, hover, total);
+            if (SUCCEEDED(target_->EndDraw())) {
+                return true;
+            }
+            ResetTarget();
+        }
+        return false;
+    }
+
+private:
+    struct CachedIcon {
+        WindowId window;
+        UINT dpi;
+        ULONGLONG expires;
+        ComPtr<ID2D1Bitmap> bitmap;
+    };
+
+    bool MakeFormat(float size, DWRITE_FONT_WEIGHT weight, ComPtr<IDWriteTextFormat>& format,
+                    DWRITE_TEXT_ALIGNMENT alignment = DWRITE_TEXT_ALIGNMENT_LEADING) {
+        wchar_t locale[LOCALE_NAME_MAX_LENGTH] = L"en-US";
+        GetUserDefaultLocaleName(locale, ARRAYSIZE(locale));
+        if (FAILED(write_->CreateTextFormat(L"Segoe UI", nullptr, weight, DWRITE_FONT_STYLE_NORMAL,
+                   DWRITE_FONT_STRETCH_NORMAL, size, locale, format.GetAddressOf()))) {
+            return false;
+        }
+        format->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+        format->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        format->SetTextAlignment(alignment);
+        DWRITE_TRIMMING trimming{DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0};
+        ComPtr<IDWriteInlineObject> ellipsis;
+        if (SUCCEEDED(write_->CreateEllipsisTrimmingSign(format.Get(), ellipsis.GetAddressOf()))) {
+            format->SetTrimming(&trimming, ellipsis.Get());
+        }
+        return true;
+    }
+
+    bool EnsureTarget() {
+        RECT rect{};
+        GetClientRect(window_, &rect);
+        const auto size = D2D1::SizeU(std::max(1L, rect.right), std::max(1L, rect.bottom));
+        if (target_) {
+            const auto previous = target_->GetPixelSize();
+            if (previous.width == size.width && previous.height == size.height) {
+                return true;
+            }
+            if (SUCCEEDED(target_->Resize(size))) {
+                return true;
+            }
+            ResetTarget();
+        }
+        const auto properties = D2D1::RenderTargetProperties(D2D1_RENDER_TARGET_TYPE_DEFAULT,
+            D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED), 96, 96);
+        if (FAILED(factory_->CreateHwndRenderTarget(properties,
+                   D2D1::HwndRenderTargetProperties(window_, size), target_.GetAddressOf())) ||
+            FAILED(target_->CreateSolidColorBrush(D2D1::ColorF(0), brush_.GetAddressOf()))) {
+            ResetTarget();
+            return false;
+        }
+        target_->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+        return true;
+    }
+
+    void ResetTarget() {
+        for (auto& tile : tiles_) {
+            tile.icon.Reset();
+            tile.title.clear();
+        }
+        loaded_ = 0;
+        icons_.clear();
+        brush_.Reset();
+        target_.Reset();
+    }
+
+    ComPtr<ID2D1Bitmap> IconFor(WindowId id) {
+        if (!imaging_ || !target_) {
+            return {};
+        }
+        const ULONGLONG now = GetTickCount64();
+        std::erase_if(icons_, [&](const CachedIcon& entry) { return entry.expires <= now; });
+        auto found = std::find_if(icons_.begin(), icons_.end(),
+            [&](const CachedIcon& entry) { return entry.window == id && entry.dpi == dpi_; });
+        if (found != icons_.end()) {
+            return found->bitmap;
+        }
+
+        HWND hosted = HostedAppWindow(id.hwnd);
+        HICON borrowed = ReadWindowIcon(id.hwnd, dpi_);
+        if (!borrowed && hosted) {
+            borrowed = ReadWindowIcon(hosted, dpi_);
+        }
+        if (!borrowed) {
+            HWND iconWindow = hosted ? hosted : id.hwnd;
+            borrowed = reinterpret_cast<HICON>(GetClassLongPtrW(iconWindow, GCLP_HICON));
+            if (!borrowed) {
+                borrowed = reinterpret_cast<HICON>(GetClassLongPtrW(iconWindow, GCLP_HICONSM));
+            }
+        }
+
+        ComPtr<ID2D1Bitmap> bitmap;
+        if (borrowed) {
+            // Application and class icons are borrowed handles.
+            ComPtr<IWICBitmap> source;
+            ComPtr<IWICBitmapSource> premultiplied;
+            if (SUCCEEDED(imaging_->CreateBitmapFromHICON(borrowed, source.GetAddressOf())) &&
+                SUCCEEDED(WICConvertBitmapSource(GUID_WICPixelFormat32bppPBGRA, source.Get(),
+                                                 premultiplied.GetAddressOf()))) {
+                target_->CreateBitmapFromWicBitmap(premultiplied.Get(), bitmap.GetAddressOf());
+            }
+        }
+        if (icons_.size() == 96) {
+            icons_.erase(icons_.begin());
+        }
+        icons_.push_back({id, dpi_, now + (bitmap ? 60000 : 5000), bitmap});
+        return bitmap;
+    }
+
+    void Text(std::wstring_view text, IDWriteTextFormat* format, D2D1_RECT_F rect, D2D1_COLOR_F color) {
+        brush_->SetColor(color);
+        target_->DrawTextW(text.data(), static_cast<UINT32>(text.size()), format, rect, brush_.Get(),
+                           D2D1_DRAW_TEXT_OPTIONS_CLIP);
+    }
+
+    void Fill(D2D1_RECT_F rect, float radius, D2D1_COLOR_F color) {
+        brush_->SetColor(color);
+        target_->FillRoundedRectangle(D2D1::RoundedRect(rect, radius, radius), brush_.Get());
+    }
+
+    void Border(D2D1_RECT_F rect, float radius, D2D1_COLOR_F color, float weight) {
+        brush_->SetColor(color);
+        target_->DrawRoundedRectangle(D2D1::RoundedRect(rect, radius, radius), brush_.Get(), weight);
+    }
+
+    void DrawIcon(const Tile& tile, D2D1_RECT_F rect) {
+        if (tile.icon) {
+            target_->DrawBitmap(tile.icon.Get(), rect);
+            return;
+        }
+        const float inset = (rect.right - rect.left) * 0.18f;
+        rect.left += inset;
+        rect.right -= inset;
+        rect.top += inset;
+        rect.bottom -= inset;
+        Border(rect, 2.0f, palette_.muted, 1.25f);
+        brush_->SetColor(palette_.muted);
+        target_->DrawLine(D2D1::Point2F(rect.left, rect.top + 3),
+                          D2D1::Point2F(rect.right, rect.top + 3), brush_.Get(), 1.0f);
+    }
+
+    void DrawPanel(int selected, int hover, int total) {
+        const float width = layout_.width;
+        const float height = layout_.height;
+        constexpr float pad = Layout::padding;
+        Border(D2D1::RectF(0.65f, 0.65f, width - 0.65f, height - 0.65f),
+               layout_.radius, palette_.line, 1.1f);
+        const auto position = std::to_wstring(selected + 1) + L" / " + std::to_wstring(total);
+        const auto selectedTile = std::find_if(tiles_.begin(), tiles_.end(),
+            [&](const Tile& tile) { return tile.index == selected; });
+        const bool haveTitle = selectedTile != tiles_.end() && !selectedTile->title.empty();
+        Text(haveTitle ? std::wstring_view(selectedTile->title) : L"Switch windows", heading_.Get(),
+             D2D1::RectF(pad + 1, 7, width - 70, 43), palette_.text);
+        Text(position, count_.Get(), D2D1::RectF(width - 67, 7, width - pad, 43), palette_.muted);
+
+        for (size_t slot = 0; slot < tiles_.size(); ++slot) {
+            const Tile& tile = tiles_[slot];
+            const auto rect = layout_.Card(static_cast<int>(slot));
+            const bool active = tile.index == selected;
+            const auto fill = active ? Mix(palette_.card, palette_.accent, 0.13f) :
+                (tile.index == hover ? Mix(palette_.card, palette_.text, 0.07f) : palette_.card);
+            Fill(rect, 11, fill);
+            Border(rect, 11, active ? palette_.accent : palette_.line, active ? 1.8f : 0.8f);
+
+            const auto preview = layout_.Preview(static_cast<int>(slot));
+            Fill(preview, 6, palette_.preview);
+            const float cx = (preview.left + preview.right) * 0.5f;
+            const float cy = (preview.top + preview.bottom) * 0.5f;
+            DrawIcon(tile, D2D1::RectF(cx - 18, cy - 18, cx + 18, cy + 18));
+            const float cyLabel = rect.bottom - 19;
+            DrawIcon(tile, D2D1::RectF(rect.left + 12, cyLabel - 9, rect.left + 30, cyLabel + 9));
+            if (!tile.title.empty()) {
+                Text(tile.title, label_.Get(), D2D1::RectF(rect.left + 38, rect.bottom - 34,
+                     rect.right - 10, rect.bottom - 5), palette_.text);
+            }
+        }
+
+        const std::wstring_view legend = width >= 360 ?
+            L"\x2190 \x2191 \x2193 \x2192  Navigate     Enter  Select     Esc  Cancel" :
+            L"Enter  Select     Esc  Cancel";
+        Text(legend, detail_.Get(), D2D1::RectF(pad + 1, height - 31, width - pad, height - 7),
+             palette_.muted);
+    }
+
+    HWND window_ = nullptr;
+    UINT dpi_ = 96;
+    Layout layout_;
+    Palette palette_{};
+    std::vector<Tile> tiles_;
+    size_t loaded_ = 0;
+    std::vector<CachedIcon> icons_;
+    ComPtr<ID2D1Factory> factory_;
+    ComPtr<IDWriteFactory> write_;
+    ComPtr<IWICImagingFactory> imaging_;
+    ComPtr<IDWriteTextFormat> heading_;
+    ComPtr<IDWriteTextFormat> label_;
+    ComPtr<IDWriteTextFormat> detail_;
+    ComPtr<IDWriteTextFormat> count_;
+    ComPtr<ID2D1HwndRenderTarget> target_;
+    ComPtr<ID2D1SolidColorBrush> brush_;
+};
+
 struct Session {
     UINT_PTR id = 0;
     HWND origin = nullptr;
@@ -482,6 +1146,7 @@ public:
         if (sessionNotifications_) {
             WTSUnRegisterSessionNotification(window_);
         }
+        overlay_.Detach();
         if (window_) {
             DestroyWindow(window_);
         }
@@ -491,6 +1156,8 @@ public:
     }
 
     static DWORD WINAPI Run(void* context) {
+        const PerMonitorDpi dpi;
+        const HRESULT com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
         try {
             auto& runtime = *static_cast<Runtime*>(context);
             Switcher switcher(runtime);
@@ -499,6 +1166,9 @@ public:
             }
         } catch (...) {
             Wh_Log(L"Prism initialization failed");
+        }
+        if (SUCCEEDED(com)) {
+            CoUninitialize();
         }
         return 0;
     }
@@ -525,6 +1195,10 @@ private:
         }
         const BOOL excludeFromPeek = TRUE;
         DwmSetWindowAttribute(window_, DWMWA_EXCLUDED_FROM_PEEK, &excludeFromPeek, sizeof(excludeFromPeek));
+        if (!overlay_.Initialize(window_)) {
+            Wh_Log(L"Prism Direct2D or DirectWrite initialization failed");
+            return false;
+        }
 
         taskbarCreated_ = RegisterWindowMessageW(L"TaskbarCreated");
         current_ = this;
@@ -634,6 +1308,66 @@ private:
                     CheckSession();
                 } else if (wParam == kRestoreTimer && restore_.window) {
                     TryActivate();
+                } else if (wParam == kShowTimer && session_.id) {
+                    KillTimer(window_, kShowTimer);
+                    ShowOverlay();
+                } else if (wParam == kDetailsTimer && visible_) {
+                    if (!overlay_.LoadDetail(session_.windows, session_.selected)) {
+                        KillTimer(window_, kDetailsTimer);
+                        detailsScheduled_ = false;
+                    }
+                    InvalidateRect(window_, nullptr, FALSE);
+                }
+                return 0;
+            case WM_PAINT:
+                ValidateRect(hwnd, nullptr);
+                if (visible_) {
+                    if (!overlay_.Draw(session_.selected, hover_, static_cast<int>(session_.windows.size()))) {
+                        FailOpen();
+                    } else {
+                        QueueDetails();
+                    }
+                }
+                return 0;
+            case WM_ERASEBKGND:
+                return 1;
+            case WM_MOUSEMOVE:
+                if (visible_) {
+                    SetHover(overlay_.HitTest(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)));
+                }
+                return 0;
+            case WM_MOUSELEAVE:
+                pressedTile_ = -1;
+                SetHover(-1);
+                return 0;
+            case WM_LBUTTONDOWN:
+                if (visible_) {
+                    pressedTile_ = overlay_.HitTest(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam));
+                }
+                return 0;
+            case WM_LBUTTONUP:
+                if (visible_ && pressedTile_ >= 0 &&
+                    pressedTile_ == overlay_.HitTest(GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam))) {
+                    session_.selected = pressedTile_;
+                    Commit();
+                }
+                pressedTile_ = -1;
+                return 0;
+            case WM_MOUSEWHEEL:
+                if (visible_) {
+                    const int delta = GET_WHEEL_DELTA_WPARAM(wParam);
+                    Move(delta > 0 ? Direction::Previous : Direction::Next);
+                }
+                return 0;
+            case WM_DISPLAYCHANGE:
+            case WM_SETTINGCHANGE:
+            case WM_THEMECHANGED:
+            case WM_DWMCOMPOSITIONCHANGED:
+                EndSession();
+                return 0;
+            case WM_DPICHANGED:
+                if (visible_) {
+                    EndSession();
                 }
                 return 0;
             case WM_WTSSESSION_CHANGE:
@@ -692,6 +1426,13 @@ private:
         }
         if (!SetTimer(window_, kSessionTimer, kSessionInterval, nullptr)) {
             FailOpen();
+            return;
+        }
+        const auto elapsed = GetTickCount64() - session_.began;
+        if (elapsed >= static_cast<ULONGLONG>(settings_.holdDelay)) {
+            ShowOverlay();
+        } else if (!SetTimer(window_, kShowTimer, settings_.holdDelay - static_cast<UINT>(elapsed), nullptr)) {
+            FailOpen();
         }
         if (settings_.diagnostics) {
             Wh_Log(L"Prism session %llu: %zu windows in %llu ms",
@@ -712,14 +1453,79 @@ private:
         }
     }
 
+    void ShowOverlay() {
+        if (visible_ || runtime_.inputSession.load() != session_.id || !KeyDown(VK_MENU) ||
+            !OriginStillFocused() || (session_.windows.size() == 1 &&
+                session_.windows.front().hwnd == session_.originTask)) {
+            return;
+        }
+        const int total = static_cast<int>(session_.windows.size());
+        if (!overlay_.Configure(session_.monitor, total, settings_)) {
+            FailOpen();
+            return;
+        }
+        // Positioning and device initialization can outlast a quick release.
+        if (runtime_.inputSession.load() != session_.id || !KeyDown(VK_MENU)) {
+            return;
+        }
+        overlay_.SetPage(session_.selected, total);
+        visible_ = true;
+        ShowWindow(window_, SW_SHOWNOACTIVATE);
+        InvalidateRect(window_, nullptr, FALSE);
+        UpdateWindow(window_);
+        if (settings_.diagnostics && visible_) {
+            Wh_Log(L"Prism overlay presented after %llu ms", GetTickCount64() - session_.began);
+        }
+    }
+
+    void QueueDetails() {
+        if (!detailsScheduled_ && overlay_.HasPendingDetails()) {
+            detailsScheduled_ = SetTimer(window_, kDetailsTimer, 10, nullptr) != 0;
+        }
+    }
+
+    void SetHover(int index) {
+        if (!visible_ || hover_ == index) {
+            return;
+        }
+        if (hover_ < 0 && index >= 0) {
+            TRACKMOUSEEVENT tracking{sizeof(tracking), TME_LEAVE, window_, 0};
+            TrackMouseEvent(&tracking);
+        }
+        hover_ = index;
+        InvalidateRect(window_, nullptr, FALSE);
+    }
+
     void Move(Direction direction) {
         const int count = static_cast<int>(session_.windows.size());
+        const int columns = visible_ ? overlay_.Grid().columns : 1;
+        const int rows = (count + columns - 1) / columns;
+        const bool vertical = (direction == Direction::Up || direction == Direction::Down) && rows > 1;
         const int step = direction == Direction::Previous || direction == Direction::Up ? -1 : 1;
-        for (int index = (session_.selected + step + count) % count;
-             index != session_.selected; index = (index + step + count) % count) {
-            const auto& candidate = session_.windows[index];
+        const int column = session_.selected % columns;
+        int next = session_.selected;
+        for (int examined = 0; examined < (vertical ? rows : count); ++examined) {
+            if (vertical) {
+                const int row = (next / columns + step + rows) % rows;
+                next = std::min(row * columns + column, count - 1);
+            } else {
+                next = (next + step + count) % count;
+            }
+            if (next == session_.selected) {
+                break;
+            }
+            const auto& candidate = session_.windows[next];
             if (candidate.Exists() && IsTaskSurface(candidate.hwnd)) {
-                session_.selected = index;
+                session_.selected = next;
+                if (visible_) {
+                    const int capacity = overlay_.Grid().Capacity();
+                    if (next / capacity * capacity != overlay_.PageStart()) {
+                        overlay_.SetPage(next, count);
+                        hover_ = -1;
+                        pressedTile_ = -1;
+                    }
+                    InvalidateRect(window_, nullptr, FALSE);
+                }
                 return;
             }
         }
@@ -732,6 +1538,16 @@ private:
         UINT_PTR expected = session_.id;
         runtime_.inputSession.compare_exchange_strong(expected, 0);
         KillTimer(window_, kSessionTimer);
+        KillTimer(window_, kShowTimer);
+        KillTimer(window_, kDetailsTimer);
+        detailsScheduled_ = false;
+        if (visible_) {
+            visible_ = false;
+            ShowWindow(window_, SW_HIDE);
+        }
+        hover_ = -1;
+        pressedTile_ = -1;
+        overlay_.Clear();
         session_ = {};
     }
 
@@ -810,6 +1626,7 @@ private:
     WindowCatalog catalog_;
     Session session_;
     Restore restore_;
+    Overlay overlay_;
     HWND window_ = nullptr;
     HANDLE keyboardThread_ = nullptr;
     HWINEVENTHOOK foregroundHook_ = nullptr;
@@ -818,6 +1635,10 @@ private:
     bool sessionNotifications_ = false;
     bool suspended_ = false;
     bool failed_ = false;
+    bool visible_ = false;
+    bool detailsScheduled_ = false;
+    int hover_ = -1;
+    int pressedTile_ = -1;
 };
 
 }  // namespace

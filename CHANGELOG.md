@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Added a delayed, DPI-aware Direct2D and DirectWrite grid with mouse navigation, themes, accent settings, and a bounded icon cache.
+
+## Switching core milestone
+
 - Implemented the foreground MRU catalog, task window filtering, scoped keyboard hook and activation flow.
 - Added session cancellation, foreground-change handling, and minimized-window restore with bounded retries.
 - Compiled and linked the x64 switching core with Windhawk 1.7.3 and its bundled Clang 20.1.3.
