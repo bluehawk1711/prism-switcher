@@ -438,9 +438,237 @@ double Millis(LARGE_INTEGER begin, LARGE_INTEGER end, LARGE_INTEGER frequency) {
     return (end.QuadPart - begin.QuadPart) * 1000.0 / frequency.QuadPart;
 }
 
+void TestTaskViewLayout() {
+    Check(SupportsTaskViewVersion(10, 0, 19041) && SupportsTaskViewVersion(10, 0, 19045) &&
+          !SupportsTaskViewVersion(10, 0, 19040) && !SupportsTaskViewVersion(10, 0, 22000),
+          "allow only the Windows 10 Task View ABI family");
+    bool fits = true;
+    for (const RECT screen : {RECT{-900, -300, -500, 640}, RECT{0, 0, 460, 330}, RECT{0, 0, 1920, 1080}}) {
+        for (const int count : {0, 1, 5, 60}) {
+            const auto layout = TaskViewLayout::Measure(screen, 1.6f, count);
+            const auto last = layout.grid.Card(layout.grid.Capacity() - 1);
+            const auto add = layout.NewDesktop(layout.desktopSlots);
+            fits &= layout.grid.scale > 0 && last.right <= layout.grid.width &&
+                    last.bottom < layout.grid.height && add.right < layout.grid.width;
+        }
+    }
+    Check(fits, "fit the fullscreen grid and desktop cards on portrait and small monitors");
 }
 
-int main() {
+void TestTaskView(HWND host, HWND first, HWND second) {
+    VirtualDesktops desktop;
+    DesktopSnapshot original;
+    const bool connected = SUCCEEDED(desktop.Initialize()) && SUCCEEDED(desktop.Snapshot(original));
+    Check(connected, "connect to the installed Windows virtual desktop service");
+    if (!connected) {
+        return;
+    }
+    GUID temporary{};
+    const HRESULT created = desktop.Create(temporary);
+    Check(SUCCEEDED(created), "create a temporary desktop through Windows");
+    if (FAILED(created)) {
+        return;
+    }
+    struct Cleanup {
+        const VirtualDesktops& desktop;
+        GUID original;
+        GUID temporary;
+        ~Cleanup() {
+            GUID current{};
+            if (SUCCEEDED(desktop.Current(current)) && current == temporary) {
+                desktop.Switch(original);
+            }
+            DesktopSnapshot snapshot;
+            if (SUCCEEDED(desktop.Snapshot(snapshot)) &&
+                std::ranges::any_of(snapshot.desktops, [&](const auto& item) { return item.id == temporary; })) {
+                desktop.Remove(temporary, original);
+            }
+            fixtureForeground.store(nullptr);
+            emulateKeys.store(false);
+        }
+    } cleanup{desktop, original.current, temporary};
+
+    wchar_t marker[39]{};
+    StringFromGUID2(temporary, marker, ARRAYSIZE(marker));
+    const auto originalName = L"Prism temporary " + std::wstring(marker);
+    const auto renamed = L"Prism renamed " + std::wstring(marker);
+    if (FAILED(desktop.Rename(temporary, originalName))) {
+        Check(false, "mark the temporary desktop for safe UI testing");
+        return;
+    }
+    DesktopSnapshot snapshot;
+    const auto indexOf = [&](const GUID& id) {
+        return static_cast<int>(std::ranges::find_if(snapshot.desktops, [&](const auto& info) {
+            return info.id == id;
+        }) - snapshot.desktops.begin());
+    };
+    if (FAILED(desktop.Snapshot(snapshot)) ||
+        indexOf(temporary) >= static_cast<int>(snapshot.desktops.size())) {
+        Check(false, "find the temporary desktop in the live desktop list");
+        return;
+    }
+    const int target = indexOf(temporary);
+
+    Runtime runtime;
+    runtime.module = GetModuleHandleW(nullptr);
+    WindowCatalog catalog;
+    catalog.Record(first);
+    Overlay shared;
+    if (!shared.Initialize(host)) {
+        Check(false, "prepare the shared renderer for Task View");
+        return;
+    }
+    TaskView view(runtime, catalog);
+    Settings settings;
+    settings.acrylic = false;
+    settings.animations = false;
+    view.Configure(settings, shared);
+    Check(!runtime.taskViewReady.load(), "leave Win+Tab native when Task View is disabled");
+    settings.taskViewEnabled = true;
+    view.Configure(settings, shared);
+    const auto findView = [] {
+        HWND window = nullptr;
+        EnumThreadWindows(GetCurrentThreadId(), [](HWND candidate, LPARAM param) -> BOOL {
+            wchar_t name[64]{};
+            GetClassNameW(candidate, name, ARRAYSIZE(name));
+            if (std::wstring_view(name) != kTaskViewClass) {
+                return TRUE;
+            }
+            *reinterpret_cast<HWND*>(param) = candidate;
+            return FALSE;
+        }, reinterpret_cast<LPARAM>(&window));
+        return window;
+    };
+    if (!runtime.taskViewReady.load()) {
+        Check(false, "initialize the Task View window and its settings");
+        return;
+    }
+    fixtureForeground.store(first);
+    emulateKeys.store(true);
+    if (!view.Toggle(first)) {
+        Check(false, "open the foreground Task View panel");
+        return;
+    }
+    HWND window = findView();
+    RECT bounds{};
+    GetWindowRect(window, &bounds);
+    MONITORINFO monitor{};
+    monitor.cbSize = sizeof(monitor);
+    Check(GetMonitorInfoW(MonitorFromWindow(first, MONITOR_DEFAULTTONEAREST), &monitor) &&
+          EqualRect(&bounds, &monitor.rcMonitor) && IsWindowVisible(window),
+          "place Task View across the full foreground monitor");
+    const auto key = [&](WPARAM vk) { SendMessageW(window, WM_KEYDOWN, vk, 0); };
+    const auto selectTemporary = [&] {
+        if (FAILED(desktop.Snapshot(snapshot)) || snapshot.current != original.current ||
+            indexOf(temporary) != target) {
+            return false;
+        }
+        const int current = indexOf(original.current);
+        key(VK_TAB);
+        for (int i = 0; i < std::abs(target - current); ++i) {
+            key(target > current ? VK_RIGHT : VK_LEFT);
+        }
+        return true;
+    };
+    if (!selectTemporary()) {
+        Check(false, "focus the temporary desktop in the shelf");
+        return;
+    }
+    key(VK_F2);
+    const HWND edit = FindWindowExW(window, nullptr, L"EDIT", nullptr);
+    wchar_t editText[65]{};
+    GetWindowTextW(edit, editText, ARRAYSIZE(editText));
+    Check(edit && originalName == editText, "open the temporary desktop rename field with F2");
+    if (!edit || originalName != editText) {
+        return;
+    }
+    SetWindowTextW(edit, renamed.c_str());
+    SendMessageW(edit, WM_KEYDOWN, VK_RETURN, 0);
+    Check(WaitUntil([&] {
+              return SUCCEEDED(desktop.Snapshot(snapshot)) &&
+                     std::ranges::any_of(snapshot.desktops, [&](const auto& card) {
+                         return card.id == temporary && card.name == renamed;
+                     });
+          }), "save the desktop name through the inline editor");
+
+    const auto layout = TaskViewLayout::Measure(bounds, WindowDpi(window) / 96.0f,
+                                                static_cast<int>(catalog.Collect(nullptr).size()));
+    Check(WaitUntil([&] { return Near(SamplePreview(layout.grid, 0), RGB(175, 54, 106)); }),
+          "display the visible source window as a live Task View thumbnail");
+    const auto sourceBox = layout.grid.Card(0);
+    const auto destinationBox = layout.DesktopPreview(target % layout.desktopSlots);
+    const auto point = [&](const D2D1_RECT_F& box) {
+        return MAKELPARAM(static_cast<SHORT>((box.left + box.right) * layout.grid.scale / 2),
+                          static_cast<SHORT>((box.top + box.bottom) * layout.grid.scale / 2));
+    };
+    SendMessageW(window, WM_LBUTTONDOWN, MK_LBUTTON, point(sourceBox));
+    SendMessageW(window, WM_MOUSEMOVE, MK_LBUTTON, point(destinationBox));
+    SendMessageW(window, WM_LBUTTONUP, 0, point(destinationBox));
+    GUID membership{};
+    Check(WaitUntil([&] {
+              return SUCCEEDED(desktop.WindowDesktop(WindowId::Read(first), membership)) && membership == temporary;
+          }), "drag a window onto another virtual desktop");
+    key(VK_RETURN);
+    GUID visible{};
+    Check(WaitUntil([&] {
+              return SUCCEEDED(desktop.Current(visible)) && visible == temporary && !view.IsOpen();
+          }), "switch desktops with Enter and dismiss Task View");
+    if (visible == temporary) {
+        fixtureForeground.store(first);
+        const bool newView = view.Toggle(first);
+        window = findView();
+        Check(newView && window && IsWindowVisible(window) && !CloakFlags(window),
+              "reopen Task View on the newly active desktop");
+        view.Close(true);
+        Check(SUCCEEDED(desktop.Switch(original.current)) && WaitUntil([&] {
+                  return SUCCEEDED(desktop.Current(visible)) && visible == original.current &&
+                         desktop.WindowIsCurrent(WindowId::Read(second)) && !CloakFlags(second);
+              }), "restore the original desktop");
+    }
+
+    fixtureForeground.store(second);
+    Check(view.Toggle(second), "reopen Task View after switching desktops");
+    window = findView();
+    const bool selectedTemporary = view.IsOpen() && selectTemporary();
+    if (selectedTemporary) {
+        key(VK_F2);
+    }
+    const HWND selectionCheck = FindWindowExW(window, nullptr, L"EDIT", nullptr);
+    editText[0] = 0;
+    GetWindowTextW(selectionCheck, editText, ARRAYSIZE(editText));
+    const bool verifiedSelection = selectionCheck && renamed == editText;
+    Check(verifiedSelection, "identify the temporary desktop before the remove command");
+    if (verifiedSelection) {
+        SendMessageW(selectionCheck, WM_KEYDOWN, VK_ESCAPE, 0);
+        const bool editClosed = WaitUntil([&] { return !IsWindow(selectionCheck); });
+        if (editClosed) {
+            key(VK_DELETE);
+        }
+        Check(editClosed && WaitUntil([&] { return SUCCEEDED(desktop.Snapshot(snapshot)) && snapshot == original; }),
+              "remove the temporary desktop and preserve the original desktop list");
+        key(VK_ESCAPE);
+        Check(!view.IsOpen() && !findView() && FixtureGetForegroundWindow() == second,
+              "close Task View and return focus on Escape");
+    }
+    view.Close(true);
+    const DWORD gdiBefore = GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS);
+    const DWORD userBefore = GetGuiResources(GetCurrentProcess(), GR_USEROBJECTS);
+    bool reopened = true;
+    for (int i = 0; i < 8; ++i) {
+        reopened &= view.Toggle(second);
+        view.Close(true);
+    }
+    Check(reopened && GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS) <= gdiBefore &&
+          GetGuiResources(GetCurrentProcess(), GR_USEROBJECTS) <= userBefore,
+          "release Task View resources across eight open and close cycles");
+    view.Shutdown();
+    Check(!runtime.taskViewReady.load() && !findView(),
+          "release the Task View window and restore native Win+Tab on shutdown");
+}
+
+}
+
+int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     const PerMonitorDpi dpi;
     const HRESULT com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
@@ -507,6 +735,7 @@ int main() {
     }
     TestKeyboard(overlayWindow);
     TestMotionCurves();
+    TestTaskViewLayout();
     const auto primary = ChooseMonitor(MonitorChoice::Primary, first);
     Settings settings;
     settings.theme = ThemeChoice::Dark;
@@ -634,6 +863,9 @@ int main() {
         overlay.Detach();
     }
     TestLifetime(module, first, second);
+    if (argc == 2 && std::string_view(argv[1]) == "--task-view") {
+        TestTaskView(overlayWindow, first, second);
+    }
     for (HWND window : {overlayWindow, appWindow, owned, protectedWindow, cloaked,
                         tool, hidden, minimized, second, first}) {
         DestroyWindow(window);

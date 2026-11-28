@@ -1,6 +1,6 @@
 # Prism Switcher
 
-Prism is a native Alt+Tab replacement for Windhawk 1.7.3 on Windows 10 x64. It uses a delayed, non-activating Direct2D panel with live DWM thumbnails and a most-recently-used window list.
+Prism is a native Alt+Tab replacement for Windhawk 1.7.3 on Windows 10 x64. It uses a delayed Direct2D panel with live DWM thumbnails and a most recently used window list. It also offers an optional Win+Tab Task View.
 
 ## Use in Windhawk
 
@@ -16,6 +16,24 @@ Create a new local mod in Windhawk and replace the editor contents with [prism-s
 | Escape | Dismiss the panel. |
 
 Use the mod's **Settings** tab to change the theme, accent, acrylic tint, panel scale, corner radius, grid, hold delay, animation timing, and display scope. Disabling live previews enables a compact icon-and-title layout. Minimized windows use icons by default. Enable cached minimized previews if your applications supply usable DWM images.
+
+## Task View
+
+Turn on **Replace Windows Task View** in Prism’s settings to open the fullscreen overview with **Win+Tab**. It covers the display selected by Prism’s monitor setting and shows windows from the current virtual desktop across all displays. It uses the same theme, accent, acrylic and motion settings as Alt+Tab.
+
+| Input | Action |
+| --- | --- |
+| Win+Tab, Escape, or the close button | Dismiss the overview. |
+| Tab, arrows, and Enter | Change sections, navigate the cards, and activate a window or desktop. |
+| Page Up, Page Down, mouse wheel, or the page arrows | Browse additional windows or desktops. |
+| New desktop | Create a desktop and focus its card. |
+| F2 or the pencil on a desktop card | Rename that desktop. Enter saves and Escape cancels. |
+| Delete or the × on a desktop card | Remove that desktop. Windows moves its apps to a neighboring desktop. |
+| Drag a window card onto a desktop, or use Ctrl+M and Enter | Move that window to the chosen desktop. |
+
+The active desktop has an accent dot and a representative live preview when a window surface is available. Inactive desktop cards use miniature window shapes and app icons while Windows hides their surfaces. The window grid uses live DWM thumbnails with the same minimized and protected window fallbacks as Alt+Tab.
+
+Task View is off by default. It checks for Windows 10 builds 19041 through 19045 and verifies the desktop services before accepting Win+Tab. Other builds, failed initialization, or turning off the setting leave native Task View available. Nimbus Menu can stay enabled.
 
 ## Motion and color
 
@@ -40,5 +58,7 @@ Run the build script with your Windhawk 1.7.3 installation directory. Add the sm
 ```powershell
 .\tests\build.ps1 -WindhawkRoot 'C:\Program Files\Windhawk' -Smoke
 ```
+
+Use `-TaskView` in place of `-Smoke` to include the live desktop test. It uses a temporary desktop, switches to it and back, and checks that the original desktop list is restored.
 
 The script writes its outputs to a temporary directory. [Architecture and references](docs/ARCHITECTURE.md) · [Test results and manual checklist](docs/TESTING.md) · [Changelog](CHANGELOG.md)

@@ -1,12 +1,12 @@
 // ==WindhawkMod==
 // @id              prism-switcher
 // @name            Prism Switcher
-// @description     A native, customizable Alt+Tab switcher
-// @version         0.4.1
+// @description     A native Alt+Tab switcher with an optional Win+Tab Task View
+// @version         0.5.0
 // @author          Gourav
 // @include         explorer.exe
 // @architecture    amd64
-// @compilerOptions -ld2d1 -ldwrite -ldwmapi -lwtsapi32 -lwindowscodecs -lole32 -luuid -lgdi32 -ladvapi32
+// @compilerOptions -ld2d1 -ldwrite -ldwmapi -lwtsapi32 -lwindowscodecs -lole32 -luuid -lgdi32 -ladvapi32 -lruntimeobject -lcomctl32
 // ==/WindhawkMod==
 
 // ==WindhawkModReadme==
@@ -22,6 +22,10 @@ monitor scope, grid, and animations. Choose an accent preset or a custom
 hex color. Panel motion, card navigation, and hover effects have separate
 controls. Prism respects Windows transparency, high contrast, and animation
 preferences.
+
+Enable **Replace Windows Task View** in Settings on Windows 10 2004 through
+22H2 to open Prism's desktop overview with Win+Tab. Use Tab to change sections
+and the arrow keys to navigate. Drag windows onto desktop previews to move them.
 
 Built for Windhawk 1.7.3 on Windows 10 x64. Keep one Alt+Tab replacement
 enabled. Nimbus Menu uses separate Start and dock controls.
@@ -135,6 +139,9 @@ enabled. Nimbus Menu uses separate Start and dock controls.
   $options:
   - all: All monitors
   - current: Overlay monitor only
+- taskViewEnabled: false
+  $name: Replace Windows Task View
+  $description: Use Win+Tab for Prism's fullscreen desktop overview on Windows 10 2004 through 22H2.
 - diagnostics: false
   $name: Diagnostic timing
   $description: Log session timings and activation results when Windhawk logging is enabled.
@@ -143,10 +150,14 @@ enabled. Nimbus Menu uses separate Start and dock controls.
 
 #include <windows.h>
 #include <windowsx.h>
+#include <commctrl.h>
 #include <d2d1.h>
 #include <dwrite.h>
 #include <dwmapi.h>
+#include <servprov.h>
+#include <shobjidl.h>
 #include <wincodec.h>
+#include <winstring.h>
 #include <wrl/client.h>
 #include <wtsapi32.h>
 
@@ -166,6 +177,7 @@ enabled. Nimbus Menu uses separate Start and dock controls.
 namespace {
 
 constexpr wchar_t kOverlayClass[] = L"PrismSwitcher.Overlay";
+constexpr wchar_t kTaskViewClass[] = L"PrismSwitcher.TaskView";
 constexpr UINT kBeginForward = WM_APP + 1;
 constexpr UINT kBeginBackward = WM_APP + 2;
 constexpr UINT kNavigate = WM_APP + 3;
@@ -173,6 +185,8 @@ constexpr UINT kCommit = WM_APP + 4;
 constexpr UINT kCancel = WM_APP + 5;
 constexpr UINT kSettingsChanged = WM_APP + 6;
 constexpr UINT kShellHotkey = WM_APP + 7;
+constexpr UINT kTaskViewHotkey = WM_APP + 8;
+constexpr UINT kTaskViewRename = WM_APP + 9;
 constexpr ULONG_PTR kAltMenuInputTag = 0x50726973;
 constexpr UINT_PTR kSessionTimer = 1;
 constexpr UINT_PTR kRestoreTimer = 2;
@@ -213,6 +227,7 @@ struct Settings {
     bool closeMotion = true;
     bool expandSelection = false;
     bool monitorOnly = false;
+    bool taskViewEnabled = false;
     bool diagnostics = false;
 };
 
@@ -291,6 +306,7 @@ Settings ReadSettings() {
         settings.monitor = MonitorChoice::Primary;
     }
     settings.monitorOnly = StringSettingEquals(L"scope", L"current");
+    settings.taskViewEnabled = Wh_GetIntSetting(L"taskViewEnabled") != 0;
     if (StringSettingEquals(L"theme", L"dark")) {
         settings.theme = ThemeChoice::Dark;
     } else if (StringSettingEquals(L"theme", L"light")) {
@@ -349,13 +365,13 @@ DWORD ShellProcess() {
     return WindowId::Read(GetShellWindow()).process;
 }
 
-bool IsCloaked(HWND hwnd) {
+DWORD CloakFlags(HWND hwnd) {
     DWORD cloaked = 0;
-    return SUCCEEDED(DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked;
+    return SUCCEEDED(DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) ? cloaked : 0;
 }
 
 // APPWINDOW lets an application explicitly expose an otherwise owned window.
-bool IsTaskSurface(HWND hwnd) {
+bool IsTaskSurface(HWND hwnd, bool allowDesktopCloak = false) {
     if (!IsWindowVisible(hwnd) || hwnd == GetShellWindow()) {
         return false;
     }
@@ -370,7 +386,7 @@ bool IsTaskSurface(HWND hwnd) {
     wchar_t className[128]{};
     GetClassNameW(hwnd, className, ARRAYSIZE(className));
     const std::wstring_view name(className);
-    if (name == kOverlayClass || name == L"Progman" || name == L"WorkerW" ||
+    if (name == kOverlayClass || name == kTaskViewClass || name == L"Progman" || name == L"WorkerW" ||
         name == L"Shell_TrayWnd" || name == L"Shell_SecondaryTrayWnd" ||
         name == L"TaskListThumbnailWnd" || name == L"MultitaskingViewFrame" ||
         name == L"TaskSwitcherWnd" || name == L"#32768" ||
@@ -381,20 +397,20 @@ bool IsTaskSurface(HWND hwnd) {
     RECT rect{};
     return (IsIconic(hwnd) ||
             (GetWindowRect(hwnd, &rect) && rect.right > rect.left && rect.bottom > rect.top)) &&
-           !IsCloaked(hwnd);
+           !(CloakFlags(hwnd) & ~(allowDesktopCloak ? DWM_CLOAKED_SHELL : 0u));
 }
 
-HWND TaskWindow(HWND hwnd) {
+HWND TaskWindow(HWND hwnd, bool allowDesktopCloak = false) {
     HWND root = GetAncestor(hwnd, GA_ROOT);
     for (unsigned depth = 0; root && depth < 32; ++depth) {
         HWND owner = GetWindow(root, GW_OWNER);
         if (!owner || (GetWindowLongPtrW(root, GWL_EXSTYLE) & WS_EX_APPWINDOW) ||
-            !IsTaskSurface(owner)) {
+            !IsTaskSurface(owner, allowDesktopCloak)) {
             break;
         }
         root = owner;
     }
-    return root && IsTaskSurface(root) ? root : nullptr;
+    return root && IsTaskSurface(root, allowDesktopCloak) ? root : nullptr;
 }
 
 HWND ActivationTarget(HWND hwnd) {
@@ -406,7 +422,7 @@ HWND ActivationTarget(HWND hwnd) {
             (GetWindowLongPtrW(popup, GWL_EXSTYLE) & WS_EX_APPWINDOW)) {
             break;
         }
-        if (IsWindowVisible(popup) && IsWindowEnabled(popup) && !IsCloaked(popup) &&
+        if (IsWindowVisible(popup) && IsWindowEnabled(popup) && !CloakFlags(popup) &&
             !(GetWindowLongPtrW(popup, GWL_EXSTYLE) & WS_EX_NOACTIVATE)) {
             target = popup;
         }
@@ -440,17 +456,18 @@ public:
         }
     }
 
-    std::vector<WindowId> Collect(HMONITOR monitorFilter) const {
+    std::vector<WindowId> Collect(HMONITOR monitorFilter, bool allowDesktopCloak = false) const {
         struct Context {
             HMONITOR monitor;
+            bool allowDesktopCloak;
             std::vector<WindowId> windows;
-        } context{monitorFilter, {}};
+        } context{monitorFilter, allowDesktopCloak, {}};
         if (!EnumWindows([](HWND hwnd, LPARAM param) -> BOOL {
                 auto& context = *reinterpret_cast<Context*>(param);
                 if (context.monitor && MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL) != context.monitor) {
                     return TRUE;
                 }
-                if (TaskWindow(hwnd) != hwnd) {
+                if (TaskWindow(hwnd, context.allowDesktopCloak) != hwnd) {
                     return TRUE;
                 }
                 if (const auto window = WindowId::Read(hwnd)) {
@@ -493,6 +510,9 @@ struct Runtime {
     std::atomic<DWORD> keyEpoch{0};
     std::atomic<bool> accepting{false};
     std::atomic<bool> keyboardReady{false};
+    std::atomic<bool> taskViewReady{false};
+    std::atomic<bool> taskViewPending{false};
+    std::atomic<HWND> taskViewOrigin{nullptr};
 
     UINT_PTR NewSession() {
         const auto id = nextSession.fetch_add(1) + 1;
@@ -540,7 +560,7 @@ bool HasHigherIntegrity(HWND window) {
 class ShellHotkeys {
 public:
     void Install(Runtime& runtime) {
-        if (hook_ || !runtime.focusProxy.load()) {
+        if (hook_ || (!runtime.focusProxy.load() && !runtime.taskViewReady.load())) {
             return;
         }
         // Windows 10 names the host window instead of its message thread.
@@ -584,8 +604,14 @@ public:
     static bool Forward(Runtime& runtime, const MSG& message) {
         const UINT modifiers = LOWORD(message.lParam);
         if (message.message != WM_HOTKEY || HIWORD(message.lParam) != VK_TAB ||
-            (modifiers != MOD_ALT && modifiers != (MOD_ALT | MOD_SHIFT)) ||
-            !runtime.accepting.load() || !runtime.keyboardReady.load() ||
+            !runtime.accepting.load()) {
+            return false;
+        }
+        if (modifiers == MOD_WIN) {
+            return ForwardTaskView(runtime, message);
+        }
+        if ((modifiers != MOD_ALT && modifiers != (MOD_ALT | MOD_SHIFT)) ||
+            !runtime.keyboardReady.load() ||
             runtime.pendingBegin.load()) {
             return false;
         }
@@ -607,7 +633,31 @@ public:
                             reinterpret_cast<LPARAM>(origin)) != FALSE;
     }
 
+    void ReplayTaskView(HWND target, WPARAM id) const {
+        if (shell_.Exists() && GetWindowThreadProcessId(target, nullptr) == shell_.thread) {
+            PostMessageW(target, WM_HOTKEY, id, MAKELPARAM(MOD_WIN, VK_TAB));
+        }
+    }
+
 private:
+    static bool ForwardTaskView(Runtime& runtime, const MSG& message) {
+        const HWND target = runtime.window.load();
+        if (!runtime.taskViewReady.load() || !message.hwnd || !target) {
+            return false;
+        }
+        if (runtime.taskViewPending.exchange(true)) {
+            return true;
+        }
+        const HWND origin = GetForegroundWindow();
+        runtime.taskViewOrigin.store(origin);
+        if (origin && AllowSetForegroundWindow(GetCurrentProcessId()) &&
+            PostMessageW(target, kTaskViewHotkey, message.wParam, reinterpret_cast<LPARAM>(message.hwnd))) {
+            return true;
+        }
+        runtime.taskViewPending.store(false);
+        return false;
+    }
+
     static LRESULT CALLBACK GetMessageHook(int code, WPARAM mode, LPARAM param) {
         callbacks_.fetch_add(1);
         if (code == HC_ACTION && mode == PM_REMOVE && param) {
@@ -641,6 +691,7 @@ void PumpMessages(HANDLE stop) {
             if (message.message == WM_QUIT) {
                 return;
             }
+            TranslateMessage(&message);
             DispatchMessageW(&message);
         }
     }
@@ -837,6 +888,256 @@ private:
 
 
 using Microsoft::WRL::ComPtr;
+
+constexpr bool SupportsTaskViewVersion(DWORD major, DWORD minor, DWORD build) {
+    return major == 10 && minor == 0 && build >= 19041 && build <= 19045;
+}
+
+namespace desktop10 {
+
+// Versioned shell ABI for Windows 10 2004 through 22H2. Use these declarations
+// only after verifying the OS version and querying the exact interface IDs.
+constexpr GUID kShell = {0xc2f03a33, 0x21f5, 0x47fa, {0xb4, 0xbb, 0x15, 0x63, 0x62, 0xa2, 0xf2, 0x39}};
+constexpr GUID kService = {0xc5e0cdca, 0x7b6e, 0x41b2, {0x9f, 0xc4, 0xd9, 0x39, 0x75, 0xcc, 0x46, 0x7b}};
+constexpr GUID kManager = {0x0f3a72b0, 0x4566, 0x487e, {0x9a, 0x33, 0x4e, 0xd3, 0x02, 0xf6, 0xd6, 0xce}};
+constexpr GUID kDesktop = {0xff72ffdd, 0xbe7e, 0x43fc, {0x9c, 0x03, 0xad, 0x81, 0x68, 0x1e, 0x88, 0xe4}};
+constexpr GUID kNamedDesktop = {0x31ebde3f, 0x6ec3, 0x4cbd, {0xb9, 0xfb, 0x0e, 0xf6, 0xd0, 0x9b, 0x41, 0xf4}};
+constexpr GUID kViews = {0x1841c6d7, 0x4f9d, 0x42c0, {0xaf, 0x41, 0x87, 0x47, 0x53, 0x8f, 0x10, 0xe5}};
+
+struct Desktop : IUnknown {
+    virtual HRESULT STDMETHODCALLTYPE IsViewVisible(IUnknown*, BOOL*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetId(GUID*) = 0;
+};
+
+struct NamedDesktop : Desktop {
+    virtual HRESULT STDMETHODCALLTYPE GetName(HSTRING*) = 0;
+};
+
+struct Manager : IUnknown {
+    virtual HRESULT STDMETHODCALLTYPE GetCount(UINT*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE MoveView(IUnknown*, Desktop*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE CanMoveView(IUnknown*, BOOL*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetCurrent(Desktop**) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetList(IObjectArray**) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetAdjacent(Desktop*, int, Desktop**) = 0;
+    virtual HRESULT STDMETHODCALLTYPE Switch(Desktop*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE Create(Desktop**) = 0;
+    virtual HRESULT STDMETHODCALLTYPE Remove(Desktop*, Desktop*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE Find(GUID*, Desktop**) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetSwitchViews(Desktop*, IObjectArray**, IObjectArray**) = 0;
+    virtual HRESULT STDMETHODCALLTYPE SetName(Desktop*, HSTRING) = 0;
+};
+
+struct Views : IUnknown {
+    virtual HRESULT STDMETHODCALLTYPE GetViews(IObjectArray**) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetViewsByZOrder(IObjectArray**) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetViewsByAppId(PCWSTR, IObjectArray**) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetViewForWindow(HWND, IUnknown**) = 0;
+};
+
+struct ScopedName {
+    HSTRING value = nullptr;
+    ~ScopedName() { WindowsDeleteString(value); }
+};
+
+}  // namespace desktop10
+
+struct DesktopInfo {
+    GUID id{};
+    std::wstring name;
+    bool operator==(const DesktopInfo&) const = default;
+};
+
+struct DesktopSnapshot {
+    GUID current{};
+    std::vector<DesktopInfo> desktops;
+    bool operator==(const DesktopSnapshot&) const = default;
+};
+
+class VirtualDesktops {
+public:
+    HRESULT Initialize() {
+        using GetVersion = LONG(WINAPI*)(OSVERSIONINFOW*);
+        const auto version = reinterpret_cast<GetVersion>(
+            GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "RtlGetVersion"));
+        OSVERSIONINFOW os{};
+        os.dwOSVersionInfoSize = sizeof(os);
+        if (!version || version(&os) != 0 ||
+            !SupportsTaskViewVersion(os.dwMajorVersion, os.dwMinorVersion, os.dwBuildNumber)) {
+            return HRESULT_FROM_WIN32(ERROR_OLD_WIN_VERSION);
+        }
+        ComPtr<IServiceProvider> shell;
+        HRESULT hr = CoCreateInstance(desktop10::kShell, nullptr, CLSCTX_LOCAL_SERVER,
+                                      IID_PPV_ARGS(shell.GetAddressOf()));
+        if (SUCCEEDED(hr)) {
+            hr = shell->QueryService(desktop10::kService, desktop10::kManager,
+                                     reinterpret_cast<void**>(manager_.ReleaseAndGetAddressOf()));
+        }
+        if (SUCCEEDED(hr)) {
+            hr = shell->QueryService(desktop10::kViews, desktop10::kViews,
+                                     reinterpret_cast<void**>(views_.ReleaseAndGetAddressOf()));
+        }
+        if (SUCCEEDED(hr)) {
+            hr = CoCreateInstance(CLSID_VirtualDesktopManager, nullptr, CLSCTX_INPROC_SERVER,
+                                  IID_PPV_ARGS(windows_.ReleaseAndGetAddressOf()));
+        }
+        if (FAILED(hr)) {
+            Reset();
+        }
+        return hr;
+    }
+
+    void Reset() {
+        windows_.Reset();
+        views_.Reset();
+        manager_.Reset();
+    }
+
+    HRESULT Snapshot(DesktopSnapshot& result) const {
+        DesktopSnapshot snapshot;
+        HRESULT hr = Current(snapshot.current);
+        if (FAILED(hr)) {
+            return hr;
+        }
+        ComPtr<IObjectArray> desktops;
+        hr = manager_->GetList(desktops.GetAddressOf());
+        if (FAILED(hr) || !desktops) {
+            return FAILED(hr) ? hr : E_UNEXPECTED;
+        }
+        UINT count = 0;
+        hr = desktops->GetCount(&count);
+        if (FAILED(hr) || !count || count > 256) {
+            return FAILED(hr) ? hr : E_UNEXPECTED;
+        }
+        snapshot.desktops.reserve(count);
+        bool foundCurrent = false;
+        for (UINT i = 0; i < count; ++i) {
+            ComPtr<desktop10::Desktop> desktop;
+            hr = desktops->GetAt(i, desktop10::kDesktop, reinterpret_cast<void**>(desktop.GetAddressOf()));
+            if (FAILED(hr) || !desktop) {
+                return FAILED(hr) ? hr : E_UNEXPECTED;
+            }
+            DesktopInfo info;
+            hr = desktop->GetId(&info.id);
+            if (FAILED(hr)) {
+                return hr;
+            }
+            foundCurrent |= info.id == snapshot.current;
+            ComPtr<desktop10::NamedDesktop> named;
+            desktop10::ScopedName name;
+            if (SUCCEEDED(desktop->QueryInterface(desktop10::kNamedDesktop,
+                                                  reinterpret_cast<void**>(named.GetAddressOf()))) &&
+                named && SUCCEEDED(named->GetName(&name.value))) {
+                UINT32 length = 0;
+                const PCWSTR text = WindowsGetStringRawBuffer(name.value, &length);
+                info.name.assign(text, std::min<UINT32>(length, 256));
+            }
+            if (info.name.empty()) {
+                info.name = L"Desktop " + std::to_wstring(i + 1);
+            }
+            snapshot.desktops.push_back(std::move(info));
+        }
+        if (!foundCurrent) {
+            return E_UNEXPECTED;
+        }
+        result = std::move(snapshot);
+        return S_OK;
+    }
+
+    HRESULT Current(GUID& id) const {
+        if (!manager_) {
+            return E_NOINTERFACE;
+        }
+        ComPtr<desktop10::Desktop> desktop;
+        const HRESULT hr = manager_->GetCurrent(desktop.GetAddressOf());
+        return FAILED(hr) ? hr : desktop ? desktop->GetId(&id) : E_UNEXPECTED;
+    }
+
+    HRESULT WindowDesktop(WindowId window, GUID& id) const {
+        return windows_ && window.Exists() ? windows_->GetWindowDesktopId(window.hwnd, &id) : E_INVALIDARG;
+    }
+
+    bool WindowIsCurrent(WindowId window) const {
+        BOOL current = FALSE;
+        return windows_ && SUCCEEDED(windows_->IsWindowOnCurrentVirtualDesktop(window.hwnd, &current)) && current;
+    }
+
+    HRESULT Create(GUID& id) const {
+        if (!manager_) {
+            return E_NOINTERFACE;
+        }
+        ComPtr<desktop10::Desktop> desktop;
+        const HRESULT hr = manager_->Create(desktop.GetAddressOf());
+        return FAILED(hr) ? hr : desktop ? desktop->GetId(&id) : E_UNEXPECTED;
+    }
+
+    HRESULT Rename(const GUID& id, std::wstring_view text) const {
+        if (text.empty() || text.size() > 64) {
+            return E_INVALIDARG;
+        }
+        ComPtr<desktop10::Desktop> desktop;
+        HRESULT hr = Find(id, desktop);
+        if (FAILED(hr)) {
+            return hr;
+        }
+        desktop10::ScopedName name;
+        hr = WindowsCreateString(text.data(), static_cast<UINT32>(text.size()), &name.value);
+        return FAILED(hr) ? hr : manager_->SetName(desktop.Get(), name.value);
+    }
+
+    HRESULT Switch(const GUID& id) const {
+        ComPtr<desktop10::Desktop> desktop;
+        const HRESULT hr = Find(id, desktop);
+        return FAILED(hr) ? hr : manager_->Switch(desktop.Get());
+    }
+
+    HRESULT Remove(const GUID& id, const GUID& fallback) const {
+        if (id == fallback) {
+            return E_INVALIDARG;
+        }
+        ComPtr<desktop10::Desktop> desktop, neighbor;
+        HRESULT hr = Find(id, desktop);
+        if (SUCCEEDED(hr)) {
+            hr = Find(fallback, neighbor);
+        }
+        return FAILED(hr) ? hr : manager_->Remove(desktop.Get(), neighbor.Get());
+    }
+
+    HRESULT Move(WindowId window, const GUID& id) const {
+        if (!views_ || !window.Exists()) {
+            return E_INVALIDARG;
+        }
+        ComPtr<desktop10::Desktop> desktop;
+        HRESULT hr = Find(id, desktop);
+        if (FAILED(hr)) {
+            return hr;
+        }
+        ComPtr<IUnknown> view;
+        hr = views_->GetViewForWindow(window.hwnd, view.GetAddressOf());
+        if (FAILED(hr) || !view) {
+            return FAILED(hr) ? hr : E_UNEXPECTED;
+        }
+        BOOL canMove = FALSE;
+        hr = manager_->CanMoveView(view.Get(), &canMove);
+        if (FAILED(hr) || !canMove || !window.Exists()) {
+            return FAILED(hr) ? hr : E_ACCESSDENIED;
+        }
+        return manager_->MoveView(view.Get(), desktop.Get());
+    }
+
+private:
+    HRESULT Find(GUID id, ComPtr<desktop10::Desktop>& desktop) const {
+        if (!manager_) {
+            return E_NOINTERFACE;
+        }
+        const HRESULT hr = manager_->Find(&id, desktop.GetAddressOf());
+        return SUCCEEDED(hr) && !desktop ? E_UNEXPECTED : hr;
+    }
+
+    ComPtr<desktop10::Manager> manager_;
+    ComPtr<desktop10::Views> views_;
+    ComPtr<IVirtualDesktopManager> windows_;
+};
 
 class PerMonitorDpi {
 public:
@@ -1061,6 +1362,8 @@ struct Layout {
     float cardWidth = 0;
     float cardHeight = 0;
     float radius = 0;
+    float cardLeft = padding;
+    float cardTop = header;
     int columns = 1;
     int rows = 1;
     bool previews = true;
@@ -1103,14 +1406,117 @@ struct Layout {
     }
 
     D2D1_RECT_F Card(int slot) const {
-        const float x = padding + (slot % columns) * (cardWidth + gap);
-        const float y = header + (slot / columns) * (cardHeight + gap);
+        const float x = cardLeft + (slot % columns) * (cardWidth + gap);
+        const float y = cardTop + (slot / columns) * (cardHeight + gap);
         return D2D1::RectF(x, y, x + cardWidth, y + cardHeight);
     }
 
     D2D1_RECT_F Preview(int slot) const {
         const auto card = Card(slot);
         return D2D1::RectF(card.left + 7, card.top + 7, card.right - 7, card.bottom - 36);
+    }
+};
+
+enum class ViewPart {
+    None, Close, Window, Desktop, NewDesktop, Rename, Remove,
+    DesktopsBack, DesktopsNext, WindowsBack, WindowsNext,
+};
+
+struct ViewHit {
+    ViewPart part = ViewPart::None;
+    int index = -1;
+    bool operator==(const ViewHit&) const = default;
+};
+
+bool Contains(const D2D1_RECT_F& box, D2D1_POINT_2F point) {
+    return point.x >= box.left && point.x < box.right && point.y >= box.top && point.y < box.bottom;
+}
+
+struct TaskViewLayout {
+    Layout grid;
+    float margin = 32;
+    float desktopWidth = 168;
+    float desktopHeight = 116;
+    float windowsHeading = 0;
+    int desktopSlots = 1;
+
+    static TaskViewLayout Measure(RECT screen, float scale, int count) {
+        TaskViewLayout overview;
+        auto& grid = overview.grid;
+        grid.bounds = screen;
+        grid.scale = std::min({scale, grid.PixelWidth() / 360.0f, grid.PixelHeight() / 420.0f});
+        grid.width = grid.PixelWidth() / grid.scale;
+        grid.height = grid.PixelHeight() / grid.scale;
+        overview.margin = std::clamp(grid.width * 0.045f, 18.0f, 68.0f);
+        const float width = grid.width - 2 * overview.margin;
+        overview.desktopHeight = std::clamp(grid.height * 0.14f, 78.0f, 138.0f);
+        overview.desktopSlots = std::clamp(static_cast<int>((width - 102) / 150), 1, 7);
+        overview.desktopWidth = std::min(204.0f, (width - 100) / overview.desktopSlots - Layout::gap);
+        overview.windowsHeading = 108 + overview.desktopHeight;
+
+        const float gridTop = overview.windowsHeading + 38;
+        const float height = grid.height - gridTop - 57;
+        const int maxCols = std::clamp(static_cast<int>((width + Layout::gap) / 222), 1, 6);
+        const int maxRows = std::clamp(static_cast<int>((height + Layout::gap) / 159), 1, 5);
+        count = std::max(1, count);
+        grid.columns = maxCols;
+        grid.rows = maxRows;
+        if (count <= maxCols * maxRows) {
+            float bestArea = 0;
+            for (int cols = 1; cols <= std::min(count, maxCols); ++cols) {
+                const int rows = (count + cols - 1) / cols;
+                if (rows > maxRows) {
+                    continue;
+                }
+                const float cardWidth = std::min(480.0f, (width - Layout::gap * (cols - 1)) / cols);
+                const float cardHeight = std::min(cardWidth * 0.69f, (height - Layout::gap * (rows - 1)) / rows);
+                const float area = cardWidth * cardHeight;
+                if (area > bestArea) {
+                    bestArea = area;
+                    grid.columns = cols;
+                    grid.rows = rows;
+                }
+            }
+        }
+        grid.cardWidth = std::min(480.0f, (width - (grid.columns - 1) * Layout::gap) / grid.columns);
+        grid.cardHeight = std::min(grid.cardWidth * 0.69f,
+                                   (height - (grid.rows - 1) * Layout::gap) / grid.rows);
+        grid.cardLeft = (grid.width - grid.cardWidth * grid.columns - Layout::gap * (grid.columns - 1)) / 2;
+        const float usedHeight = grid.cardHeight * grid.rows + Layout::gap * (grid.rows - 1);
+        grid.cardTop = gridTop + (height - usedHeight) / 2;
+        return overview;
+    }
+
+    D2D1_RECT_F DesktopCard(int slot) const {
+        const float left = margin + slot * (desktopWidth + Layout::gap);
+        return D2D1::RectF(left, 94, left + desktopWidth, 94 + desktopHeight);
+    }
+
+    D2D1_RECT_F NewDesktop(int slot) const {
+        auto box = DesktopCard(slot);
+        box.right = box.left + 94;
+        return box;
+    }
+
+    D2D1_RECT_F DesktopPreview(int slot) const {
+        const auto box = DesktopCard(slot);
+        return D2D1::RectF(box.left + 6, box.top + 6, box.right - 6, box.bottom - 32);
+    }
+
+    D2D1_RECT_F DesktopAction(int slot, bool remove) const {
+        const auto box = DesktopCard(slot);
+        const float right = box.right - (remove ? 5.0f : 31.0f);
+        return D2D1::RectF(right - 24, box.bottom - 27, right, box.bottom - 4);
+    }
+
+    D2D1_RECT_F Close() const {
+        return D2D1::RectF(grid.width - margin - 40, 18, grid.width - margin, 50);
+    }
+
+    D2D1_RECT_F PageButton(bool desktop, bool next) const {
+        const float right = grid.width - margin - (next ? 0 : 84);
+        const float top = desktop ? 59 : windowsHeading;
+        return D2D1::RectF(right - 29, top, right, top + 27);
     }
 };
 
@@ -1290,10 +1696,48 @@ struct Tile {
     float startHover = 0;
 };
 
+struct DesktopCardData {
+    DesktopInfo info;
+    std::array<WindowId, 2> samples{};
+    int windowCount = 0;
+    bool active = false;
+    bool operator==(const DesktopCardData&) const = default;
+};
+
+struct DesktopTile {
+    DesktopCardData data;
+    int index = 0;
+    LiveThumbnail preview;
+    bool previewAttempted = false;
+};
+
+struct TaskViewFrame {
+    int windowCount = 0;
+    int desktopCount = 0;
+    int windowSelection = -1;
+    int desktopSelection = -1;
+    int dropDesktop = -1;
+    int editedDesktop = -1;
+    ViewHit hover;
+    std::wstring_view status;
+    float emphasis = 1;
+    float gridOpacity = 1;
+};
+
 class Overlay {
 public:
-    bool Initialize(HWND window) {
+    bool Initialize(HWND window, const Overlay* shared = nullptr) {
         window_ = window;
+        if (shared) {
+            factory_ = shared->factory_;
+            write_ = shared->write_;
+            imaging_ = shared->imaging_;
+            heading_ = shared->heading_;
+            label_ = shared->label_;
+            detail_ = shared->detail_;
+            count_ = shared->count_;
+            return EnsureTarget();
+        }
         if (FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, factory_.GetAddressOf())) ||
             FAILED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
                                        reinterpret_cast<IUnknown**>(write_.GetAddressOf())))) {
@@ -1344,14 +1788,43 @@ public:
         return true;
     }
 
+    bool ConfigureTaskView(HMONITOR monitor, int total, const Settings& settings) {
+        MONITORINFO info{};
+        info.cbSize = sizeof(info);
+        if (!GetMonitorInfoW(monitor, &info)) {
+            return false;
+        }
+        const auto& bounds = info.rcMonitor;
+        if (bounds.left >= bounds.right || bounds.top >= bounds.bottom ||
+            !SetWindowPos(window_, nullptr, bounds.left, bounds.top, bounds.right - bounds.left,
+                          bounds.bottom - bounds.top, SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER)) {
+            return false;
+        }
+        dpi_ = WindowDpi(window_);
+        previewLayout_ = TaskViewLayout::Measure(bounds, dpi_ / 96.0f * settings.scale / 100.0f, total);
+        layout_ = previewLayout_.grid;
+        fullscreen_ = true;
+        palette_ = Palette::Read(settings);
+        minimizedThumbnails_ = settings.minimizedThumbnails;
+        hoverMotion_ = settings.hoverMotion;
+        ApplyBackdrop(settings);
+        SetPose({});
+        return true;
+    }
+
     const Layout& Grid() const { return layout_; }
     const PanelPose& Pose() const { return pose_; }
     int PageStart() const { return tiles_.empty() ? -1 : tiles_.front().index; }
     bool HighContrast() const { return palette_.highContrast; }
+    const Palette& Colors() const { return palette_; }
+    int DesktopSlots() const { return previewLayout_.desktopSlots; }
     void EnableCardMotion(bool enabled) { moveCards_ = enabled; }
 
     void SetPose(const PanelPose& pose) {
         pose_ = pose;
+        if (fullscreen_) {
+            return;
+        }
         const auto transform = PanelTransform();
         const auto bounds = TransformBox(D2D1::RectF(0, 0, layout_.width, layout_.height), transform);
         const RECT shape{static_cast<LONG>(std::floor(bounds.left)), static_cast<LONG>(std::floor(bounds.top)),
@@ -1390,6 +1863,19 @@ public:
             Tile tile{};
             tile.index = index;
             tiles_.push_back(std::move(tile));
+        }
+    }
+
+    void SetDesktopPage(const std::vector<DesktopCardData>& desktops, int start) {
+        desktopTiles_.clear();
+        start = std::clamp(start, 0, static_cast<int>(desktops.size()));
+        const int end = std::min(static_cast<int>(desktops.size()), start + DesktopSlots());
+        desktopTiles_.reserve(static_cast<size_t>(end - start));
+        for (int i = start; i < end; ++i) {
+            DesktopTile tile{};
+            tile.data = desktops[i];
+            tile.index = i;
+            desktopTiles_.push_back(std::move(tile));
         }
     }
 
@@ -1451,8 +1937,62 @@ public:
         return -1;
     }
 
+    ViewHit HitTaskView(int x, int y, int desktopCount, int windowCount) const {
+        const auto panel = PanelTransform();
+        const D2D1_POINT_2F point{(x - panel._31) / panel._11, (y - panel._32) / panel._22};
+        if (Contains(previewLayout_.Close(), point)) {
+            return {ViewPart::Close};
+        }
+        if (desktopCount > DesktopSlots()) {
+            if (Contains(previewLayout_.PageButton(true, false), point)) {
+                return {ViewPart::DesktopsBack};
+            }
+            if (Contains(previewLayout_.PageButton(true, true), point)) {
+                return {ViewPart::DesktopsNext};
+            }
+        }
+        if (windowCount > layout_.Capacity()) {
+            if (Contains(previewLayout_.PageButton(false, false), point)) {
+                return {ViewPart::WindowsBack};
+            }
+            if (Contains(previewLayout_.PageButton(false, true), point)) {
+                return {ViewPart::WindowsNext};
+            }
+        }
+        for (size_t slot = 0; slot < desktopTiles_.size(); ++slot) {
+            const int index = desktopTiles_[slot].index;
+            if (desktopCount > 1 && Contains(previewLayout_.DesktopAction(static_cast<int>(slot), true), point)) {
+                return {ViewPart::Remove, index};
+            }
+            if (Contains(previewLayout_.DesktopAction(static_cast<int>(slot), false), point)) {
+                return {ViewPart::Rename, index};
+            }
+            if (Contains(previewLayout_.DesktopCard(static_cast<int>(slot)), point)) {
+                return {ViewPart::Desktop, index};
+            }
+        }
+        if (desktopCount < 256 && Contains(previewLayout_.NewDesktop(static_cast<int>(desktopTiles_.size())), point)) {
+            return {ViewPart::NewDesktop};
+        }
+        const int window = HitTest(x, y);
+        return window >= 0 ? ViewHit{ViewPart::Window, window} : ViewHit{};
+    }
+
+    RECT DesktopNameBounds(int index) const {
+        const auto tile = std::find_if(desktopTiles_.begin(), desktopTiles_.end(),
+                                      [index](const DesktopTile& t) { return t.index == index; });
+        if (tile == desktopTiles_.end()) {
+            return {};
+        }
+        const auto box = previewLayout_.DesktopCard(static_cast<int>(tile - desktopTiles_.begin()));
+        const float scale = layout_.scale;
+        return {std::lround((box.left + 6) * scale), std::lround((box.bottom - 28) * scale),
+                std::lround((box.right - 5) * scale), std::lround((box.bottom - 5) * scale)};
+    }
+
     void Clear() {
         tiles_.clear();
+        desktopTiles_.clear();
         loaded_ = 0;
     }
 
@@ -1485,6 +2025,16 @@ public:
     }
 
     bool Draw(int selected, int hover, int total, float emphasis, float hoverProgress = 1) {
+        return Paint([&] { DrawPanel(selected, hover, total, emphasis, hoverProgress); });
+    }
+
+    bool DrawTaskView(const TaskViewFrame& frame) {
+        return Paint([&] { DrawOverview(frame); });
+    }
+
+private:
+    template <typename Draw>
+    bool Paint(Draw draw) {
         for (int attempt = 0; attempt < 2; ++attempt) {
             if (!EnsureTarget()) {
                 ResetTarget();
@@ -1492,7 +2042,7 @@ public:
             }
             target_->BeginDraw();
             target_->Clear(canvas_);
-            DrawPanel(selected, hover, total, emphasis, hoverProgress);
+            draw();
             if (SUCCEEDED(target_->EndDraw())) {
                 return true;
             }
@@ -1501,12 +2051,11 @@ public:
         return false;
     }
 
-private:
     enum class Backdrop { None, System, Accent };
 
     D2D1::Matrix3x2F PanelTransform() const {
         const float x = layout_.width * (1 - pose_.scaleX) * layout_.scale / 2;
-        const float y = layout_.height * (1 - pose_.scaleY) * layout_.scale / 2;
+        const float y = (layout_.height * (1 - pose_.scaleY) / 2 + (fullscreen_ ? pose_.offset : 0)) * layout_.scale;
         return D2D1::Matrix3x2F::Scale(layout_.scale * pose_.scaleX, layout_.scale * pose_.scaleY) *
                D2D1::Matrix3x2F::Translation(x, y);
     }
@@ -1746,9 +2295,9 @@ private:
         target_->DrawRoundedRectangle(D2D1::RoundedRect(rect, radius, radius), brush_.Get(), weight);
     }
 
-    void DrawIcon(const Tile& tile, D2D1_RECT_F rect) {
-        if (tile.icon) {
-            target_->DrawBitmap(tile.icon.Get(), rect, brush_->GetOpacity());
+    void DrawIcon(ID2D1Bitmap* icon, D2D1_RECT_F rect) {
+        if (icon) {
+            target_->DrawBitmap(icon, rect, brush_->GetOpacity());
             return;
         }
         const float inset = (rect.right - rect.left) * 0.18f;
@@ -1779,6 +2328,25 @@ private:
              D2D1::RectF(pad + 1, 7, width - 70, 43), palette_.text);
         Text(position, count_.Get(), D2D1::RectF(width - 67, 7, width - pad, 43), palette_.muted);
 
+        DrawCards(selected, hover, emphasis, hoverProgress);
+        const int pages = (total + layout_.Capacity() - 1) / layout_.Capacity();
+        const bool showPage = pages > 1 && width >= 340;
+        const float legendRight = width - pad - (showPage ? 94 : 0);
+        const std::wstring_view legend = legendRight >= 340 ?
+            L"\x2190 \x2191 \x2193 \x2192  Navigate     Enter  Select     Esc  Cancel" :
+            L"Enter  Select     Esc  Cancel";
+        Text(legend, detail_.Get(), D2D1::RectF(pad + 1, height - 31, legendRight, height - 7),
+             palette_.muted);
+        if (showPage) {
+            const auto page = L"Page " + std::to_wstring(selected / layout_.Capacity() + 1) +
+                              L" of " + std::to_wstring(pages);
+            Text(page, count_.Get(), D2D1::RectF(legendRight + 8, height - 31, width - pad, height - 7),
+                 palette_.muted);
+        }
+    }
+
+    void DrawCards(int selected, int hover, float emphasis, float hoverProgress, float gridOpacity = 1) {
+        const auto panel = PanelTransform();
         const auto drawCard = [&](size_t slot) {
             Tile& tile = tiles_[slot];
             const auto rect = layout_.Card(static_cast<int>(slot));
@@ -1787,8 +2355,8 @@ private:
             const bool hovered = tile.index == hover && !active;
             tile.hoverAmount = std::lerp(tile.startHover, hovered ? 1.0f : 0.0f, hoverProgress);
             const float highlight = std::clamp(tile.emphasis, active ? 0.38f : 0.0f, 1.0f);
-            const float opacity = active ? pose_.opacity :
-                pose_.opacity * (1 - std::min(1.0f, pose_.expansion * 1.3f));
+            const float opacity = gridOpacity * pose_.opacity *
+                (active ? 1 : 1 - std::min(1.0f, pose_.expansion * 1.3f));
             const auto card = CardTransform(rect, tile, active) * panel;
             tile.preview.Present(card, opacity);
             if (opacity == 0) {
@@ -1807,13 +2375,13 @@ private:
                 if (!tile.preview) {
                     const float cx = (preview.left + preview.right) * 0.5f;
                     const float cy = (preview.top + preview.bottom) * 0.5f;
-                    DrawIcon(tile, D2D1::RectF(cx - 18, cy - 18, cx + 18, cy + 18));
+                    DrawIcon(tile.icon.Get(), D2D1::RectF(cx - 18, cy - 18, cx + 18, cy + 18));
                 }
             }
             const float cyLabel = layout_.previews ? rect.bottom - 19 : (rect.bottom + rect.top) * 0.5f;
             const float iconSize = layout_.previews ? 9 : 12;
-            DrawIcon(tile, D2D1::RectF(rect.left + 12, cyLabel - iconSize,
-                                      rect.left + 12 + 2 * iconSize, cyLabel + iconSize));
+            DrawIcon(tile.icon.Get(), D2D1::RectF(rect.left + 12, cyLabel - iconSize,
+                                               rect.left + 12 + 2 * iconSize, cyLabel + iconSize));
             if (!tile.title.empty()) {
                 Text(tile.title, label_.Get(), D2D1::RectF(rect.left + 20 + 2 * iconSize, cyLabel - 15,
                      rect.right - 10, cyLabel + 15), tile.closed ? palette_.muted : palette_.text);
@@ -1824,31 +2392,154 @@ private:
                 drawCard(slot);
             }
         }
-        if (pose_.expansion && selectedTile != tiles_.end()) {
-            drawCard(static_cast<size_t>(selectedTile - tiles_.begin()));
+        if (pose_.expansion) {
+            const auto selection = std::find_if(tiles_.begin(), tiles_.end(),
+                                                [&](const Tile& tile) { return tile.index == selected; });
+            if (selection != tiles_.end()) {
+                drawCard(static_cast<size_t>(selection - tiles_.begin()));
+            }
         }
         target_->SetTransform(panel);
         brush_->SetOpacity(pose_.opacity);
+    }
 
-        const int pages = (total + layout_.Capacity() - 1) / layout_.Capacity();
-        const bool showPage = pages > 1 && width >= 340;
-        const float legendRight = width - pad - (showPage ? 94 : 0);
-        const std::wstring_view legend = legendRight >= 340 ?
-            L"\x2190 \x2191 \x2193 \x2192  Navigate     Enter  Select     Esc  Cancel" :
-            L"Enter  Select     Esc  Cancel";
-        Text(legend, detail_.Get(), D2D1::RectF(pad + 1, height - 31, legendRight, height - 7),
-             palette_.muted);
-        if (showPage) {
-            const auto page = L"Page " + std::to_wstring(selected / layout_.Capacity() + 1) +
-                              L" of " + std::to_wstring(pages);
-            Text(page, count_.Get(), D2D1::RectF(legendRight + 8, height - 31, width - pad, height - 7),
-                 palette_.muted);
+    void OverviewButton(D2D1_RECT_F box, PCWSTR symbol, bool highlighted) {
+        Fill(box, 6, highlighted ? Mix(palette_.card, palette_.accent, 0.23f) : palette_.card);
+        Border(box, 6, highlighted ? palette_.accent : palette_.line, 0.9f);
+        box.left = (box.left + box.right) / 2 - 4;
+        Text(symbol, label_.Get(), box, palette_.text);
+    }
+
+    void OverviewPager(bool desktop, int page, int pages, ViewHit hover) {
+        if (pages <= 1) {
+            return;
         }
+        const auto back = previewLayout_.PageButton(desktop, false);
+        const auto next = previewLayout_.PageButton(desktop, true);
+        OverviewButton(back, L"\x2039", hover.part == (desktop ? ViewPart::DesktopsBack : ViewPart::WindowsBack));
+        OverviewButton(next, L"\x203a", hover.part == (desktop ? ViewPart::DesktopsNext : ViewPart::WindowsNext));
+        Text(std::to_wstring(page) + L" / " + std::to_wstring(pages), detail_.Get(),
+             D2D1::RectF(back.right + 8, back.top, next.left - 4, back.bottom), palette_.muted);
+    }
+
+    void DrawDesktopPreview(DesktopTile& tile, D2D1_RECT_F area) {
+        Fill(area, 5, palette_.preview);
+        const auto& samples = tile.data.samples;
+        if (!samples[0].Exists()) {
+            tile.preview.Reset();
+            Text(L"No windows", detail_.Get(),
+                 D2D1::RectF(area.left + 8, area.top, area.right - 5, area.bottom), palette_.muted);
+            return;
+        }
+        const float left = area.left + 6;
+        const float top = area.top + 5;
+        const float right = area.right - 7;
+        const float bottom = area.bottom - 5;
+        auto preview = D2D1::RectF(left, top, right, bottom);
+        if (samples[1].Exists()) {
+            const float shiftX = (right - left) * 0.19f;
+            const float shiftY = (bottom - top) * 0.24f;
+            const auto behind = D2D1::RectF(left, top, right - shiftX, bottom - shiftY);
+            Fill(behind, 4, palette_.card);
+            Border(behind, 4, palette_.line, 0.8f);
+            preview.left += shiftX;
+            preview.top += shiftY;
+        }
+        Fill(preview, 4, palette_.card);
+        Border(preview, 4, palette_.line, 0.8f);
+        if (!tile.previewAttempted) {
+            tile.previewAttempted = true;
+            if (tile.data.active && !CloakFlags(samples[0].hwnd)) {
+                const auto inside = D2D1::RectF(preview.left + 2, preview.top + 2,
+                                               preview.right - 2, preview.bottom - 2);
+                tile.preview.Attach(window_, samples[0].hwnd, inside, minimizedThumbnails_);
+            }
+        }
+        tile.preview.Present(PanelTransform(), pose_.opacity);
+        if (!tile.preview) {
+            const auto icon = IconFor(samples[0]);
+            const float x = (preview.left + preview.right) / 2;
+            const float y = (preview.top + preview.bottom) / 2;
+            DrawIcon(icon.Get(), D2D1::RectF(x - 8, y - 8, x + 8, y + 8));
+        }
+    }
+
+    void DrawOverview(const TaskViewFrame& frame) {
+        target_->SetTransform(PanelTransform());
+        brush_->SetOpacity(pose_.opacity);
+        const float left = previewLayout_.margin;
+        const float right = layout_.width - left;
+        const float shelf = previewLayout_.windowsHeading;
+        Text(L"Task View", heading_.Get(), D2D1::RectF(left, 17, right - 58, 49), palette_.text);
+        OverviewButton(previewLayout_.Close(), L"\x00d7", frame.hover.part == ViewPart::Close);
+        Text(L"Desktops", label_.Get(), D2D1::RectF(left, 60, right - 120, 86), palette_.text);
+        const int deskPage = desktopTiles_.empty() ? 1 : desktopTiles_.front().index / DesktopSlots() + 1;
+        const int deskPages = (frame.desktopCount + DesktopSlots() - 1) / DesktopSlots();
+        OverviewPager(true, deskPage, deskPages, frame.hover);
+
+        for (size_t slot = 0; slot < desktopTiles_.size(); ++slot) {
+            auto& tile = desktopTiles_[slot];
+            const int row = static_cast<int>(slot);
+            const bool selected = frame.desktopSelection == tile.index;
+            const bool drop = frame.dropDesktop == tile.index;
+            const bool outlined = selected || drop || tile.data.active;
+            const auto rect = previewLayout_.DesktopCard(row);
+            Fill(rect, 11, outlined ? Mix(palette_.card, palette_.accent, drop ? 0.27f : 0.12f) : palette_.card);
+            Border(rect, 11, outlined ? palette_.accent : palette_.line, outlined ? 1.7f : 0.9f);
+            DrawDesktopPreview(tile, previewLayout_.DesktopPreview(row));
+            if (frame.editedDesktop == tile.index) {
+                continue;
+            }
+            const auto rename = previewLayout_.DesktopAction(row, false);
+            const auto remove = previewLayout_.DesktopAction(row, true);
+            if (tile.data.active) {
+                Fill(D2D1::RectF(rect.left + 9, rect.bottom - 18, rect.left + 15, rect.bottom - 12),
+                     3, palette_.accent);
+            }
+            Text(tile.data.info.name, label_.Get(),
+                 D2D1::RectF(rect.left + (tile.data.active ? 21 : 9), rect.bottom - 30,
+                              rename.left - 4, rect.bottom - 2), palette_.text);
+            OverviewButton(rename, L"\x270e", frame.hover == ViewHit{ViewPart::Rename, tile.index});
+            if (frame.desktopCount > 1) {
+                OverviewButton(remove, L"\x00d7", frame.hover == ViewHit{ViewPart::Remove, tile.index});
+            }
+        }
+
+        if (frame.desktopCount < 256) {
+            const auto box = previewLayout_.NewDesktop(static_cast<int>(desktopTiles_.size()));
+            const bool focused = frame.desktopSelection == frame.desktopCount ||
+                                 frame.hover.part == ViewPart::NewDesktop;
+            Fill(box, 11, focused ? Mix(palette_.card, palette_.accent, 0.16f) : palette_.preview);
+            Border(box, 11, focused ? palette_.accent : palette_.line, 1.1f);
+            Text(L"+", heading_.Get(), D2D1::RectF(box.left + 40, box.top + 5, box.right - 6, box.bottom - 26),
+                 palette_.accent);
+            Text(L"New desktop", detail_.Get(),
+                 D2D1::RectF(box.left + 10, box.bottom - 29, box.right - 5, box.bottom - 3), palette_.text);
+        }
+
+        Text(L"Windows  " + std::to_wstring(frame.windowCount), label_.Get(),
+             D2D1::RectF(left, shelf, right - 120, shelf + 28), palette_.text);
+        const int windowPages = (frame.windowCount + layout_.Capacity() - 1) / layout_.Capacity();
+        OverviewPager(false, std::max(0, PageStart()) / layout_.Capacity() + 1, windowPages, frame.hover);
+        if (frame.windowCount) {
+            DrawCards(frame.windowSelection, frame.hover.part == ViewPart::Window ? frame.hover.index : -1,
+                      frame.emphasis, 1, frame.gridOpacity);
+        } else {
+            Text(L"No open windows on this desktop", heading_.Get(),
+                 D2D1::RectF(left, layout_.height * 0.58f, right, layout_.height * 0.58f + 40), palette_.muted);
+        }
+        Border(D2D1::RectF(left, layout_.height - 48, right, layout_.height - 47), 0, palette_.line, 0.8f);
+        const std::wstring_view help = layout_.width >= 650 ?
+            L"Tab  Change section     Enter  Select     F2  Rename     Delete  Remove desktop     Ctrl+M  Move window     Esc  Close" :
+            L"Tab  Change section     Enter  Select     Esc  Close";
+        Text(frame.status.empty() ? help : frame.status, detail_.Get(),
+             D2D1::RectF(left, layout_.height - 44, right, layout_.height - 10), palette_.muted);
     }
 
     HWND window_ = nullptr;
     UINT dpi_ = 96;
     Layout layout_;
+    TaskViewLayout previewLayout_;
     PanelPose pose_;
     Palette palette_{};
     D2D1_COLOR_F canvas_{};
@@ -1858,7 +2549,9 @@ private:
     HoverMotion hoverMotion_ = HoverMotion::None;
     bool moveCards_ = false;
     bool minimizedThumbnails_ = false;
+    bool fullscreen_ = false;
     std::vector<Tile> tiles_;
+    std::vector<DesktopTile> desktopTiles_;
     size_t loaded_ = 0;
     std::vector<CachedIcon> icons_;
     ComPtr<ID2D1Factory> factory_;
@@ -1871,6 +2564,935 @@ private:
     ComPtr<ID2D1HwndRenderTarget> target_;
     ComPtr<ID2D1SolidColorBrush> brush_;
 };
+
+class TaskView {
+public:
+    TaskView(Runtime& runtime, const WindowCatalog& catalog) : runtime_(runtime), catalog_(catalog) {}
+    ~TaskView() { Shutdown(); }
+
+    void Configure(const Settings& settings, const Overlay& shared) {
+        Shutdown();
+        settings_ = settings;
+        if (!settings.taskViewEnabled) {
+            return;
+        }
+        DesktopSnapshot probe;
+        HRESULT hr = desktops_.Initialize();
+        if (SUCCEEDED(hr)) {
+            hr = desktops_.Snapshot(probe);
+        }
+        if (FAILED(hr)) {
+            Wh_Log(L"Prism Task View unavailable on this Windows shell (0x%08lX)", static_cast<DWORD>(hr));
+            desktops_.Reset();
+            return;
+        }
+        WNDCLASSEXW klass{};
+        klass.cbSize = sizeof(klass);
+        klass.hInstance = runtime_.module;
+        klass.lpszClassName = kTaskViewClass;
+        klass.lpfnWndProc = WindowProc;
+        klass.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        registered_ = RegisterClassExW(&klass) != 0;
+        shared_ = &shared;
+        if (!registered_ || !CreatePanelWindow()) {
+            Wh_Log(L"Prism Task View could not initialize its fullscreen panel");
+            Shutdown();
+            return;
+        }
+        DestroyPanelWindow();
+        runtime_.taskViewReady.store(true);
+    }
+
+    bool IsOpen() const { return open_; }
+
+    bool Toggle(HWND origin) {
+        if (busy_) {
+            return true;
+        }
+        if (open_) {
+            Close(true);
+            return true;
+        }
+        if (!runtime_.taskViewReady.load()) {
+            return false;
+        }
+        const Busy guard(busy_);
+        origin_ = WindowId::Read(origin);
+        monitor_ = ChooseMonitor(settings_.monitor, origin);
+        if (!CreatePanelWindow() || !Reload(true)) {
+            DestroyPanelWindow();
+            return false;
+        }
+        BOOL animation = TRUE;
+        SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &animation, 0);
+        animate_ = settings_.animations && animation && !panel_.HighContrast();
+        panel_.EnableCardMotion(animate_);
+        GoToWindows();
+        if (animate_) {
+            opening_ = GetTickCount64();
+            panel_.SetPose(OpeningPose(settings_.panelMotion, 0));
+            if (!StartMotionTimer()) {
+                FinishMotion();
+            }
+        }
+        open_ = true;
+        if (!SetWindowPos(window_, HWND_TOPMOST, 0, 0, 0, 0,
+                          SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW) ||
+            !SetForegroundWindow(window_) || GetForegroundWindow() != window_) {
+            Close(true);
+            return false;
+        }
+        SetTimer(window_, kRefresh, 750, nullptr);
+        QueueDetails();
+        Redraw();
+        UpdateWindow(window_);
+        return open_;
+    }
+
+    void OnForegroundChanged() {
+        if (open_ && !busy_ && GetForegroundWindow() != window_) {
+            Close(false);
+        }
+    }
+
+    void Close(bool restoreFocus) {
+        if (!open_) {
+            return;
+        }
+        open_ = false;
+        KillTimer(window_, kRefresh);
+        KillTimer(window_, kDetailsTimer);
+        detailsScheduled_ = false;
+        FinishMotion();
+        ClearPointer();
+        CloseEdit();
+        if (restoreFocus && GetForegroundWindow() == window_ && origin_.Exists()) {
+            SetForegroundWindow(origin_.hwnd);
+        }
+        ShowWindow(window_, SW_HIDE);
+        DestroyPanelWindow();
+        windows_.clear();
+        cards_.clear();
+        origin_ = {};
+        moveWindow_ = {};
+        hover_ = {};
+        status_.clear();
+        desktopPage_ = 0;
+        desktopSelection_ = 0;
+        windowSelection_ = 0;
+        wheelDelta_ = 0;
+    }
+
+    void Shutdown() {
+        runtime_.taskViewReady.store(false);
+        Close(true);
+        DestroyPanelWindow();
+        if (registered_) {
+            UnregisterClassW(kTaskViewClass, runtime_.module);
+            registered_ = false;
+        }
+        desktops_.Reset();
+        shared_ = nullptr;
+    }
+
+    void Fail() {
+        Shutdown();
+        Wh_Log(L"Prism returned Win+Tab to the native Task View");
+    }
+
+private:
+    struct Busy {
+        explicit Busy(bool& flag) : flag_(flag) { flag_ = true; }
+        ~Busy() { flag_ = false; }
+        bool& flag_;
+    };
+    static constexpr UINT_PTR kRefresh = 6;
+    static constexpr UINT_PTR kDragPage = 7;
+
+    bool CreatePanelWindow() {
+        // A new top-level window belongs to the active virtual desktop.
+        window_ = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, kTaskViewClass,
+                                  L"Prism Task View", WS_POPUP | WS_CLIPCHILDREN, 0, 0, 80, 64,
+                                  nullptr, nullptr, runtime_.module, this);
+        if (!window_ || !panel_.Initialize(window_, shared_)) {
+            return false;
+        }
+        const BOOL yes = TRUE;
+        DwmSetWindowAttribute(window_, DWMWA_TRANSITIONS_FORCEDISABLED, &yes, sizeof(yes));
+        DwmSetWindowAttribute(window_, DWMWA_EXCLUDED_FROM_PEEK, &yes, sizeof(yes));
+        return true;
+    }
+
+    void DestroyPanelWindow() {
+        panel_.Detach();
+        if (window_) {
+            DestroyWindow(std::exchange(window_, nullptr));
+        }
+    }
+
+    static LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
+        if (message == WM_NCCREATE) {
+            const auto* create = reinterpret_cast<const CREATESTRUCTW*>(lParam);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(create->lpCreateParams));
+        }
+        auto* view = reinterpret_cast<TaskView*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+        if (view) {
+            try {
+                return view->OnMessage(hwnd, message, wParam, lParam);
+            } catch (...) {
+                view->Fail();
+                return 0;
+            }
+        }
+        return DefWindowProcW(hwnd, message, wParam, lParam);
+    }
+
+    bool Reload(bool opening) {
+        DesktopSnapshot snapshot;
+        const HRESULT hr = desktops_.Snapshot(snapshot);
+        if (FAILED(hr)) {
+            Wh_Log(L"Prism Task View snapshot failed (0x%08lX)", static_cast<DWORD>(hr));
+            return false;
+        }
+        if (!opening && current_ != snapshot.current) {
+            Close(false);
+            return true;
+        }
+        std::vector<DesktopCardData> cards;
+        cards.reserve(snapshot.desktops.size());
+        for (auto& desktop : snapshot.desktops) {
+            DesktopCardData card;
+            card.active = desktop.id == snapshot.current;
+            card.info = std::move(desktop);
+            cards.push_back(std::move(card));
+        }
+        const auto active = std::find_if(cards.begin(), cards.end(), [](const auto& card) { return card.active; });
+        std::vector<WindowId> windows;
+        for (const auto window : catalog_.Collect(nullptr, true)) {
+            const bool uncloaked = !CloakFlags(window.hwnd);
+            GUID id{};
+            auto desktop = cards.end();
+            if (SUCCEEDED(desktops_.WindowDesktop(window, id))) {
+                desktop = std::find_if(cards.begin(), cards.end(), [&](const auto& card) { return card.info.id == id; });
+            }
+            if (uncloaked && (desktop == cards.end() || desktop == active || desktops_.WindowIsCurrent(window))) {
+                windows.push_back(window);
+                desktop = active;
+            }
+            if (desktop != cards.end()) {
+                if (desktop->windowCount < static_cast<int>(desktop->samples.size())) {
+                    desktop->samples[desktop->windowCount] = window;
+                }
+                ++desktop->windowCount;
+            }
+        }
+        if (!opening && !open_) {
+            return true;
+        }
+        const bool layoutChanged = opening || windows.size() != windows_.size();
+        if (layoutChanged && !panel_.ConfigureTaskView(monitor_, static_cast<int>(windows.size()), settings_)) {
+            return false;
+        }
+        const bool windowsChanged = layoutChanged || windows != windows_;
+        if (windowsChanged) {
+            const auto selected = opening ? WindowId::Read(TaskWindow(origin_.hwnd)) : SelectedWindow();
+            const auto it = std::find(windows.begin(), windows.end(), selected);
+            windowSelection_ = it != windows.end() ? static_cast<int>(it - windows.begin()) :
+                               std::clamp(windowSelection_, 0, std::max(0, static_cast<int>(windows.size()) - 1));
+            windows_ = std::move(windows);
+            RefreshWindowPage();
+        }
+        const bool desktopsChanged = layoutChanged || cards != cards_;
+        if (desktopsChanged) {
+            const GUID selected = IsDesktopIndex(desktopSelection_) ? cards_[desktopSelection_].info.id : snapshot.current;
+            const auto it = std::find_if(cards.begin(), cards.end(), [&](const auto& card) { return card.info.id == selected; });
+            desktopSelection_ = static_cast<int>((it != cards.end() ? it : active) - cards.begin());
+            cards_ = std::move(cards);
+            RefreshDesktopPage();
+            hover_ = {};
+        }
+        current_ = snapshot.current;
+        if (windowsChanged || desktopsChanged) {
+            Redraw();
+        }
+        return true;
+    }
+
+    bool IsDesktopIndex(int index) const { return index >= 0 && index < static_cast<int>(cards_.size()); }
+
+    WindowId SelectedWindow() const {
+        return windowSelection_ >= 0 && windowSelection_ < static_cast<int>(windows_.size())
+            ? windows_[windowSelection_] : WindowId{};
+    }
+
+    void RefreshWindowPage() {
+        panel_.SetPage(windowSelection_, static_cast<int>(windows_.size()));
+        windowMotion_ = 0;
+        gridTransition_ = false;
+        emphasis_ = 1;
+        panel_.PrimeSelection(windows_, desktopFocus_ || windows_.empty() ? -1 : windowSelection_);
+        QueueDetails();
+    }
+
+    void RefreshDesktopPage() {
+        const int closest = std::clamp(desktopSelection_, 0, std::max(0, static_cast<int>(cards_.size()) - 1));
+        desktopPage_ = closest / panel_.DesktopSlots() * panel_.DesktopSlots();
+        panel_.SetDesktopPage(cards_, desktopPage_);
+    }
+
+    void QueueDetails() {
+        if (open_ && !detailsScheduled_ && panel_.HasPendingDetails()) {
+            detailsScheduled_ = SetTimer(window_, kDetailsTimer, 15, nullptr) != 0;
+        }
+    }
+
+    void Redraw() const {
+        if (open_) {
+            InvalidateRect(window_, nullptr, FALSE);
+        }
+    }
+
+    bool StartMotionTimer() const {
+        return SetTimer(window_, kMotionTimer, settings_.motionInterval, nullptr) != 0;
+    }
+
+    void FinishMotion() {
+        KillTimer(window_, kMotionTimer);
+        opening_ = 0;
+        windowMotion_ = 0;
+        gridTransition_ = false;
+        emphasis_ = 1;
+        panel_.SetPose({});
+    }
+
+    void StepMotion() {
+        const auto now = GetTickCount64();
+        if (opening_) {
+            const float progress = std::min(1.0f, (now - opening_) / static_cast<float>(settings_.motionDuration));
+            panel_.SetPose(OpeningPose(settings_.panelMotion, progress));
+            if (progress >= 1) {
+                opening_ = 0;
+            }
+        }
+        if (windowMotion_) {
+            const float progress = std::min(1.0f, (now - windowMotion_) / static_cast<float>(settings_.navigationDuration));
+            emphasis_ = NavigationAt(settings_.navigationMotion, progress);
+            if (progress >= 1) {
+                windowMotion_ = 0;
+                gridTransition_ = false;
+            }
+        }
+        if (!opening_ && !windowMotion_) {
+            KillTimer(window_, kMotionTimer);
+        }
+        Redraw();
+    }
+
+    void Paint() {
+        std::wstring_view help = status_;
+        if (dragging_ || moveWindow_) {
+            help = dragging_ ? L"Drop the window onto a desktop" : L"Select a destination desktop and press Enter";
+        }
+        if (!panel_.DrawTaskView({static_cast<int>(windows_.size()), static_cast<int>(cards_.size()),
+                                  desktopFocus_ || windows_.empty() ? -1 : windowSelection_,
+                                  desktopFocus_ ? desktopSelection_ : -1, dragging_ ? DesktopAt(hover_) : -1,
+                                  edit_ ? editIndex_ : -1, hover_, help, emphasis_,
+                                  gridTransition_ ? std::lerp(0.3f, 1.0f, std::clamp(emphasis_, 0.0f, 1.0f)) : 1})) {
+            Fail();
+        } else if (panel_.HasPendingDetails()) {
+            QueueDetails();
+        }
+    }
+
+    ViewHit Hit(POINT point) const {
+        return panel_.HitTaskView(point.x, point.y, static_cast<int>(cards_.size()), static_cast<int>(windows_.size()));
+    }
+
+    static int DesktopAt(ViewHit hit) {
+        return hit.part == ViewPart::Desktop || hit.part == ViewPart::Rename || hit.part == ViewPart::Remove
+            ? hit.index : -1;
+    }
+
+    LRESULT OnMessage(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam);
+    void HandleKey(WPARAM key);
+    void RunAction(ViewHit hit);
+    void SelectDesktop(int index);
+    void SelectWindow(int index);
+    void GoToWindows();
+    void Page(bool desktops, int direction);
+    void MoveTo(WindowId window, int destination);
+    void SwitchTo(int index);
+    void AddDesktop();
+    void RemoveDesktop(int index);
+    void BeginRename(int index);
+    void EndRename(bool save);
+    void CloseEdit();
+    void ClearPointer();
+
+    Runtime& runtime_;
+    const WindowCatalog& catalog_;
+    Settings settings_;
+    VirtualDesktops desktops_;
+    Overlay panel_;
+    const Overlay* shared_ = nullptr;
+    HWND window_ = nullptr;
+    HWND edit_ = nullptr;
+    HFONT editFont_ = nullptr;
+    HBRUSH editBrush_ = nullptr;
+    GUID editId_{};
+    int editIndex_ = -1;
+    HMONITOR monitor_ = nullptr;
+    WindowId origin_;
+    GUID current_{};
+    std::vector<WindowId> windows_;
+    std::vector<DesktopCardData> cards_;
+    ViewHit hover_;
+    ViewHit pressed_;
+    POINT pressPoint_{};
+    WindowId pressedWindow_;
+    WindowId moveWindow_;
+    std::wstring status_;
+    ULONGLONG opening_ = 0;
+    ULONGLONG windowMotion_ = 0;
+    float emphasis_ = 1;
+    int windowSelection_ = 0;
+    int desktopSelection_ = 0;
+    int desktopPage_ = 0;
+    int wheelDelta_ = 0;
+    bool registered_ = false;
+    bool open_ = false;
+    bool busy_ = false;
+    bool animate_ = false;
+    bool desktopFocus_ = false;
+    bool dragging_ = false;
+    bool detailsScheduled_ = false;
+    bool gridTransition_ = false;
+};
+
+void TaskView::SelectDesktop(int index) {
+    const int count = static_cast<int>(cards_.size());
+    if (index < 0 || index > count || (index == count && count >= 256)) {
+        return;
+    }
+    desktopFocus_ = true;
+    desktopSelection_ = index;
+    const int onPage = std::min(index, count - 1);
+    if (onPage < desktopPage_ || onPage >= desktopPage_ + panel_.DesktopSlots()) {
+        RefreshDesktopPage();
+    }
+    panel_.PrimeSelection(windows_, -1);
+    windowMotion_ = 0;
+    gridTransition_ = false;
+    emphasis_ = 1;
+    Redraw();
+}
+
+void TaskView::SelectWindow(int index) {
+    if (index < 0 || index >= static_cast<int>(windows_.size())) {
+        return;
+    }
+    desktopFocus_ = false;
+    windowSelection_ = index;
+    const int capacity = panel_.Grid().Capacity();
+    const bool newPage = index / capacity * capacity != panel_.PageStart();
+    if (newPage) {
+        RefreshWindowPage();
+    } else {
+        panel_.PrimeSelection(windows_, index);
+    }
+    if (animate_ && open_) {
+        gridTransition_ = newPage;
+        windowMotion_ = GetTickCount64();
+        emphasis_ = 0;
+        if (!StartMotionTimer()) {
+            FinishMotion();
+        }
+    }
+    Redraw();
+}
+
+void TaskView::GoToWindows() {
+    if (windows_.empty()) {
+        SelectDesktop(desktopSelection_);
+    } else {
+        SelectWindow(windowSelection_);
+    }
+}
+
+void TaskView::Page(bool desktops, int direction) {
+    const int capacity = desktops ? panel_.DesktopSlots() : panel_.Grid().Capacity();
+    const int size = static_cast<int>(desktops ? cards_.size() : windows_.size());
+    const int pages = (size + capacity - 1) / capacity;
+    if (pages <= 1) {
+        return;
+    }
+    const int from = (desktops ? desktopPage_ : std::max(0, panel_.PageStart())) / capacity;
+    const int index = ((from + pages + direction) % pages) * capacity;
+    if (desktops) {
+        SelectDesktop(index);
+    } else {
+        SelectWindow(index);
+    }
+}
+
+void TaskView::MoveTo(WindowId window, int destination) {
+    if (!window.Exists() || !IsDesktopIndex(destination)) {
+        return;
+    }
+    const Busy guard(busy_);
+    const GUID id = cards_[destination].info.id;
+    GUID current{};
+    if (SUCCEEDED(desktops_.WindowDesktop(window, current)) && current == id) {
+        status_ = L"The window is already on that desktop.";
+    } else {
+        const HRESULT hr = desktops_.Move(window, id);
+        status_ = SUCCEEDED(hr) ? L"Window moved" : L"Windows could not move this window.";
+        if (FAILED(hr)) {
+            Wh_Log(L"Prism Task View could not move a window (0x%08lX)", static_cast<DWORD>(hr));
+        } else if (!Reload(false)) {
+            Fail();
+        }
+    }
+    Redraw();
+}
+
+void TaskView::SwitchTo(int index) {
+    if (!IsDesktopIndex(index)) {
+        return;
+    }
+    if (moveWindow_) {
+        MoveTo(std::exchange(moveWindow_, WindowId{}), index);
+        return;
+    }
+    const GUID id = cards_[index].info.id;
+    if (id == current_) {
+        Close(true);
+        return;
+    }
+    const Busy guard(busy_);
+    if (SUCCEEDED(desktops_.Switch(id))) {
+        Close(false);
+    } else {
+        status_ = L"Windows could not switch to this desktop.";
+        Redraw();
+    }
+}
+
+void TaskView::AddDesktop() {
+    if (cards_.size() >= 256 || moveWindow_) {
+        return;
+    }
+    const Busy guard(busy_);
+    GUID id{};
+    if (FAILED(desktops_.Create(id))) {
+        status_ = L"Windows could not create a desktop.";
+        Redraw();
+        return;
+    }
+    if (!Reload(false)) {
+        Fail();
+        return;
+    }
+    const auto found = std::find_if(cards_.begin(), cards_.end(), [&](const auto& card) { return card.info.id == id; });
+    if (found != cards_.end()) {
+        SelectDesktop(static_cast<int>(found - cards_.begin()));
+    }
+}
+
+void TaskView::RemoveDesktop(int index) {
+    if (!IsDesktopIndex(index) || cards_.size() <= 1 || moveWindow_) {
+        return;
+    }
+    const Busy guard(busy_);
+    const GUID id = cards_[index].info.id;
+    const GUID fallback = cards_[index > 0 ? index - 1 : 1].info.id;
+    if (FAILED(desktops_.Remove(id, fallback))) {
+        status_ = L"Windows could not remove this desktop.";
+        Redraw();
+    } else if (id == current_) {
+        Close(false);
+    } else if (!Reload(false)) {
+        Fail();
+    }
+}
+
+LRESULT CALLBACK RenameEditProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam,
+                               UINT_PTR subclass, DWORD_PTR) {
+    if (message == WM_KEYDOWN && (wParam == VK_RETURN || wParam == VK_ESCAPE || wParam == VK_TAB)) {
+        if (!(lParam & (1LL << 30))) {
+            PostMessageW(GetParent(hwnd), kTaskViewRename, wParam != VK_ESCAPE, reinterpret_cast<LPARAM>(hwnd));
+        }
+        return 0;
+    }
+    if (message == WM_CHAR && (wParam == VK_RETURN || wParam == VK_ESCAPE || wParam == VK_TAB)) {
+        return 0;
+    }
+    if (message == WM_NCDESTROY) {
+        RemoveWindowSubclass(hwnd, RenameEditProc, subclass);
+    }
+    return DefSubclassProc(hwnd, message, wParam, lParam);
+}
+
+COLORREF ToColorRef(D2D1_COLOR_F color) {
+    return RGB(std::lround(color.r * 255), std::lround(color.g * 255), std::lround(color.b * 255));
+}
+
+void TaskView::BeginRename(int index) {
+    if (!IsDesktopIndex(index) || edit_ || moveWindow_) {
+        return;
+    }
+    SelectDesktop(index);
+    FinishMotion();
+    const RECT box = panel_.DesktopNameBounds(index);
+    if (IsRectEmpty(&box)) {
+        return;
+    }
+    edit_ = CreateWindowExW(0, L"EDIT", cards_[index].info.name.c_str(),
+                            WS_CHILD | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL,
+                            box.left, box.top, box.right - box.left, box.bottom - box.top,
+                            window_, nullptr, runtime_.module, nullptr);
+    if (!edit_ || !SetWindowSubclass(edit_, RenameEditProc, 1, 0)) {
+        CloseEdit();
+        status_ = L"Prism could not open the desktop name field.";
+        Redraw();
+        return;
+    }
+    editIndex_ = index;
+    editId_ = cards_[index].info.id;
+    editFont_ = CreateFontW(-std::max(1L, std::lround(13 * panel_.Grid().scale)), 0, 0, 0,
+                            FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+                            CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
+    editBrush_ = CreateSolidBrush(ToColorRef(panel_.Colors().card));
+    if (editFont_) {
+        SendMessageW(edit_, WM_SETFONT, reinterpret_cast<WPARAM>(editFont_), TRUE);
+    }
+    SendMessageW(edit_, EM_SETLIMITTEXT, 64, 0);
+    SendMessageW(edit_, EM_SETSEL, 0, -1);
+    SetFocus(edit_);
+    status_ = L"Enter  Save name     Esc  Cancel";
+    Redraw();
+}
+
+void TaskView::CloseEdit() {
+    if (edit_) {
+        DestroyWindow(std::exchange(edit_, nullptr));
+    }
+    if (editFont_) {
+        DeleteObject(std::exchange(editFont_, nullptr));
+    }
+    if (editBrush_) {
+        DeleteObject(std::exchange(editBrush_, nullptr));
+    }
+    editIndex_ = -1;
+}
+
+void TaskView::EndRename(bool save) {
+    if (!edit_) {
+        return;
+    }
+    wchar_t buffer[65]{};
+    GetWindowTextW(edit_, buffer, ARRAYSIZE(buffer));
+    const GUID id = editId_;
+    CloseEdit();
+    if (open_ && GetForegroundWindow() == window_) {
+        SetFocus(window_);
+    }
+    status_.clear();
+    if (save) {
+        std::wstring_view text(buffer);
+        const auto first = text.find_first_not_of(L" \t");
+        if (first == std::wstring_view::npos) {
+            status_ = L"Enter a name for the desktop.";
+        } else {
+            text = text.substr(first, text.find_last_not_of(L" \t") - first + 1);
+            const Busy guard(busy_);
+            if (FAILED(desktops_.Rename(id, text))) {
+                status_ = L"Windows could not rename this desktop.";
+            } else if (!Reload(false)) {
+                Fail();
+            }
+        }
+    }
+    Redraw();
+}
+
+void TaskView::ClearPointer() {
+    pressed_ = {};
+    pressedWindow_ = {};
+    dragging_ = false;
+    if (window_) {
+        KillTimer(window_, kDragPage);
+    }
+    if (GetCapture() == window_) {
+        ReleaseCapture();
+    }
+}
+
+void TaskView::RunAction(ViewHit hit) {
+    switch (hit.part) {
+        case ViewPart::Close:
+            Close(true);
+            return;
+        case ViewPart::Window:
+            if (hit.index >= 0 && hit.index < static_cast<int>(windows_.size())) {
+                const auto window = windows_[hit.index];
+                if (window.Exists() && IsTaskSurface(window.hwnd)) {
+                    if (IsIconic(window.hwnd)) {
+                        ShowWindowAsync(window.hwnd, SW_RESTORE);
+                    }
+                    if (SetForegroundWindow(ActivationTarget(window.hwnd))) {
+                        Close(false);
+                    } else {
+                        status_ = L"Windows could not activate this window.";
+                        Redraw();
+                    }
+                }
+            }
+            return;
+        case ViewPart::Desktop:
+            SwitchTo(hit.index);
+            return;
+        case ViewPart::NewDesktop:
+            AddDesktop();
+            return;
+        case ViewPart::Rename:
+            BeginRename(hit.index);
+            return;
+        case ViewPart::Remove:
+            RemoveDesktop(hit.index);
+            return;
+        case ViewPart::DesktopsBack:
+        case ViewPart::DesktopsNext:
+            Page(true, hit.part == ViewPart::DesktopsNext ? 1 : -1);
+            return;
+        case ViewPart::WindowsBack:
+        case ViewPart::WindowsNext:
+            Page(false, hit.part == ViewPart::WindowsNext ? 1 : -1);
+            return;
+        case ViewPart::None:
+            return;
+    }
+}
+
+void TaskView::HandleKey(WPARAM key) {
+    if (KeyDown(VK_LWIN) || KeyDown(VK_RWIN)) {
+        return;
+    }
+    const bool ctrl = KeyDown(VK_CONTROL);
+    if (key == 'M' && ctrl && SelectedWindow() && !desktopFocus_) {
+        moveWindow_ = SelectedWindow();
+        const auto active = std::find_if(cards_.begin(), cards_.end(), [](const auto& card) { return card.active; });
+        SelectDesktop(static_cast<int>(active - cards_.begin()));
+        return;
+    }
+    if (ctrl) {
+        return;
+    }
+    switch (key) {
+        case VK_ESCAPE:
+            if (moveWindow_) {
+                moveWindow_ = {};
+                GoToWindows();
+            } else {
+                Close(true);
+            }
+            return;
+        case VK_TAB:
+            if (desktopFocus_ && !moveWindow_ && !windows_.empty()) {
+                GoToWindows();
+            } else {
+                SelectDesktop(desktopSelection_);
+            }
+            return;
+        case VK_RETURN:
+            if (desktopFocus_) {
+                if (desktopSelection_ < static_cast<int>(cards_.size())) {
+                    SwitchTo(desktopSelection_);
+                } else {
+                    AddDesktop();
+                }
+            } else {
+                RunAction({ViewPart::Window, windowSelection_});
+            }
+            return;
+        case VK_F2:
+            if (desktopFocus_) BeginRename(desktopSelection_);
+            return;
+        case VK_DELETE:
+            if (desktopFocus_) RemoveDesktop(desktopSelection_);
+            return;
+        case VK_PRIOR:
+        case VK_NEXT:
+            Page(desktopFocus_, key == VK_NEXT ? 1 : -1);
+            return;
+    }
+    if (desktopFocus_) {
+        if (key == VK_DOWN && !moveWindow_) {
+            GoToWindows();
+        } else if (key == VK_LEFT || key == VK_RIGHT) {
+            const int max = static_cast<int>(cards_.size()) - (moveWindow_ || cards_.size() >= 256 ? 1 : 0);
+            SelectDesktop(std::clamp(desktopSelection_ + (key == VK_RIGHT ? 1 : -1), 0, std::max(max, 0)));
+        }
+    } else if (key == VK_UP && windowSelection_ < panel_.Grid().columns) {
+        SelectDesktop(desktopSelection_);
+    } else if (key == VK_LEFT || key == VK_RIGHT || key == VK_UP || key == VK_DOWN) {
+        const auto columns = panel_.Grid().columns;
+        const int step = key == VK_LEFT ? -1 : key == VK_RIGHT ? 1 : key == VK_UP ? -columns : columns;
+        SelectWindow(std::clamp(windowSelection_ + step, 0, std::max(0, static_cast<int>(windows_.size()) - 1)));
+    }
+}
+
+LRESULT TaskView::OnMessage(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
+    const POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+    switch (message) {
+        case WM_PAINT:
+            ValidateRect(hwnd, nullptr);
+            if (open_) {
+                Paint();
+            }
+            return 0;
+        case WM_ERASEBKGND:
+            return 1;
+        case WM_CLOSE:
+            Close(true);
+            return 0;
+        case WM_TIMER:
+            if (!open_) {
+                return 0;
+            }
+            if (wParam == kMotionTimer) {
+                StepMotion();
+            } else if (wParam == kDetailsTimer) {
+                if (!panel_.LoadDetail(windows_, desktopFocus_ ? -1 : windowSelection_)) {
+                    KillTimer(window_, kDetailsTimer);
+                    detailsScheduled_ = false;
+                }
+                Redraw();
+            } else if (wParam == kDragPage && dragging_) {
+                if (hover_.part == ViewPart::DesktopsBack || hover_.part == ViewPart::DesktopsNext) {
+                    Page(true, hover_.part == ViewPart::DesktopsNext ? 1 : -1);
+                } else {
+                    KillTimer(window_, kDragPage);
+                }
+            } else if (wParam == kRefresh && !busy_ && !edit_ && pressed_.part == ViewPart::None) {
+                const Busy guard(busy_);
+                if (!Reload(false)) {
+                    Fail();
+                }
+            }
+            return 0;
+        case WM_KEYDOWN:
+            if (!open_ || busy_) {
+                return 0;
+            }
+            if (!(lParam & (1LL << 30)) || (wParam >= VK_LEFT && wParam <= VK_DOWN)) {
+                HandleKey(wParam);
+            }
+            return 0;
+        case WM_MOUSEMOVE:
+            if (open_ && !busy_) {
+                const auto hit = Hit(point);
+                if (hover_.part == ViewPart::None && hit.part != ViewPart::None) {
+                    TRACKMOUSEEVENT track{sizeof(track), TME_LEAVE, hwnd, 0};
+                    TrackMouseEvent(&track);
+                }
+                const bool wasDragging = dragging_;
+                if (pressedWindow_ &&
+                    (std::abs(point.x - pressPoint_.x) >= GetSystemMetrics(SM_CXDRAG) ||
+                     std::abs(point.y - pressPoint_.y) >= GetSystemMetrics(SM_CYDRAG))) {
+                    dragging_ = true;
+                }
+                if (hit != hover_ || wasDragging != dragging_) {
+                    hover_ = hit;
+                    if (dragging_ && (hit.part == ViewPart::DesktopsBack || hit.part == ViewPart::DesktopsNext)) {
+                        SetTimer(hwnd, kDragPage, 500, nullptr);
+                    } else {
+                        KillTimer(hwnd, kDragPage);
+                    }
+                    Redraw();
+                }
+            }
+            return 0;
+        case WM_MOUSELEAVE:
+            hover_ = {};
+            Redraw();
+            return 0;
+        case WM_LBUTTONDOWN:
+            if (open_ && !busy_) {
+                if (edit_) {
+                    EndRename(false);
+                }
+                pressed_ = Hit(point);
+                pressPoint_ = point;
+                if (pressed_.part == ViewPart::Window) {
+                    pressedWindow_ = windows_[pressed_.index];
+                }
+                if (pressed_.part != ViewPart::None) {
+                    SetCapture(hwnd);
+                    if (GetCapture() != hwnd) {
+                        ClearPointer();
+                    }
+                }
+            }
+            return 0;
+        case WM_LBUTTONUP:
+            if (open_ && !busy_) {
+                const ViewHit hit = Hit(point);
+                const ViewHit pressed = pressed_;
+                const auto dragged = dragging_ ? pressedWindow_ : WindowId{};
+                ClearPointer();
+                if (dragged) {
+                    MoveTo(dragged, DesktopAt(hit));
+                } else if (hit == pressed) {
+                    RunAction(hit);
+                }
+                Redraw();
+            }
+            return 0;
+        case WM_CAPTURECHANGED:
+        case WM_CANCELMODE:
+            ClearPointer();
+            Redraw();
+            return 0;
+        case WM_MOUSEWHEEL:
+            if (open_ && !busy_ && !edit_) {
+                POINT client = point;
+                ScreenToClient(hwnd, &client);
+                const auto hit = Hit(client);
+                const bool inDesktops = DesktopAt(hit) >= 0 || hit.part == ViewPart::NewDesktop ||
+                                        hit.part == ViewPart::DesktopsBack || hit.part == ViewPart::DesktopsNext;
+                if (!dragging_ || inDesktops) {
+                    wheelDelta_ += GET_WHEEL_DELTA_WPARAM(wParam);
+                    if (std::abs(wheelDelta_) >= WHEEL_DELTA) {
+                        Page(inDesktops, wheelDelta_ > 0 ? -1 : 1);
+                        wheelDelta_ %= WHEEL_DELTA;
+                    }
+                }
+            }
+            return 0;
+        case kTaskViewRename:
+            if (!busy_ && edit_ && reinterpret_cast<HWND>(lParam) == edit_) {
+                EndRename(wParam != 0);
+            }
+            return 0;
+        case WM_CTLCOLOREDIT:
+            if (editBrush_) {
+                const HDC dc = reinterpret_cast<HDC>(wParam);
+                SetTextColor(dc, ToColorRef(panel_.Colors().text));
+                SetBkColor(dc, ToColorRef(panel_.Colors().card));
+                return reinterpret_cast<LRESULT>(editBrush_);
+            }
+            break;
+        case WM_DISPLAYCHANGE:
+        case WM_DWMCOMPOSITIONCHANGED:
+        case WM_DPICHANGED:
+            if (open_ && !busy_) {
+                Close(true);
+            }
+            return 0;
+    }
+    return DefWindowProcW(hwnd, message, wParam, lParam);
+}
 
 struct Session {
     UINT_PTR id = 0;
@@ -1901,7 +3523,7 @@ struct Dismissal {
 
 class Switcher {
 public:
-    explicit Switcher(Runtime& runtime) : runtime_(runtime) {}
+    explicit Switcher(Runtime& runtime) : runtime_(runtime), taskView_(runtime, catalog_) {}
 
     ~Switcher() {
         runtime_.accepting.store(false);
@@ -1917,6 +3539,7 @@ public:
         current_ = nullptr;
         EndSession();
         ClearRestore();
+        taskView_.Shutdown();
         runtime_.window.store(nullptr);
         runtime_.focusProxy.store(nullptr);
         if (focusProxy_) {
@@ -2004,6 +3627,7 @@ private:
         runtime_.focusProxy.store(focusProxy_);
         runtime_.window.store(window_);
         settings_ = ReadSettings();
+        ConfigureTaskView();
         catalog_.Record(GetForegroundWindow());
         StartInput();
         return true;
@@ -2031,6 +3655,7 @@ private:
         }
         try {
             current_->catalog_.Record(hwnd);
+            current_->taskView_.OnForegroundChanged();
             if (current_->session_.id && !current_->OriginStillFocused()) {
                 current_->EndSession();
             }
@@ -2067,7 +3692,37 @@ private:
         runtime_.pendingBegin.store(0);
         EndSession();
         ClearRestore();
+        taskView_.Shutdown();
         Wh_Log(L"Prism returned keyboard switching to Windows after an internal error");
+    }
+
+    void ConfigureTaskView() {
+        try {
+            taskView_.Configure(settings_, overlay_);
+        } catch (...) {
+            taskView_.Fail();
+        }
+    }
+
+    void HandleTaskViewHotkey(HWND nativeWindow, WPARAM nativeId) {
+        const HWND origin = runtime_.taskViewOrigin.exchange(nullptr);
+        if (!origin || !runtime_.taskViewPending.load()) {
+            return;
+        }
+        if (runtime_.accepting.load() && origin == GetForegroundWindow()) {
+            EndSession();
+            ClearRestore();
+            try {
+                if (!taskView_.Toggle(GetForegroundWindow())) {
+                    taskView_.Fail();
+                    shellHotkeys_.ReplayTaskView(nativeWindow, nativeId);
+                }
+            } catch (...) {
+                taskView_.Fail();
+                shellHotkeys_.ReplayTaskView(nativeWindow, nativeId);
+            }
+        }
+        runtime_.taskViewPending.store(false);
     }
 
     LRESULT OnMessage(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
@@ -2085,6 +3740,9 @@ private:
                 return 0;
             case kShellHotkey:
                 BeginShellSession(reinterpret_cast<HWND>(lParam), wParam != 0);
+                return 0;
+            case kTaskViewHotkey:
+                HandleTaskViewHotkey(reinterpret_cast<HWND>(lParam), wParam);
                 return 0;
             case kNavigate:
                 if (session_.id == wParam) {
@@ -2105,6 +3763,8 @@ private:
                 EndSession();
                 ClearRestore();
                 settings_ = ReadSettings();
+                ConfigureTaskView();
+                StartInput();
                 return 0;
             case WM_TIMER:
                 if (wParam == kSessionTimer && session_.id) {
@@ -2191,6 +3851,7 @@ private:
                     runtime_.inputSession.store(0);
                     EndSession();
                     ClearRestore();
+                    taskView_.Close(false);
                 } else if (wParam == WTS_SESSION_UNLOCK ||
                            wParam == WTS_CONSOLE_CONNECT || wParam == WTS_REMOTE_CONNECT) {
                     suspended_ = false;
@@ -2251,6 +3912,10 @@ private:
     void Begin(UINT_PTR id, HWND origin, bool backward, bool shellHotkey = false) {
         if (!runtime_.accepting.load()) {
             return;
+        }
+        if (taskView_.IsOpen()) {
+            taskView_.Close(true);
+            origin = GetForegroundWindow();
         }
         EndSession();
         ClearRestore();
@@ -2685,6 +4350,7 @@ private:
     Runtime& runtime_;
     Settings settings_;
     WindowCatalog catalog_;
+    TaskView taskView_;
     Session session_;
     Restore restore_;
     Dismissal dismissal_;

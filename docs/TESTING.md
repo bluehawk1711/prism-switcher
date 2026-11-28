@@ -17,6 +17,19 @@ The host ran Windows 10 Pro 22H2 x64, build 19045, and Windhawk 1.7.3 with bundl
 
 The host's Windows transparency setting was off during these tests, so the rendered panel used the solid fallback. The build script does not install the mod or change Windhawk settings.
 
+## Task View on Windows 10 build 19045
+
+`tests/build.ps1 -TaskView` runs the existing Alt+Tab suite and adds an opt-in test against the live desktop service. It creates one temporary desktop, drives the standalone overview with Win32 keyboard and mouse messages, and restores the original desktop list. It does not rename or remove any preexisting desktop.
+
+| Area | Evidence |
+| --- | --- |
+| Shortcut route | A thread-scoped probe observed the actual Explorer Win+Tab hotkey while Nimbus Menu was enabled. A simulated repeated Tab press generated one hotkey. Suppressing that command in the probe kept both native Task View and Nimbus Start closed. |
+| Layout and previews | Checked fullscreen placement and pagination geometry on small and portrait workspaces, and sampled pixels from an actual live window thumbnail in the overview. |
+| Desktop operations | Tested creating a desktop through the shell service, renaming it in the inline editor, dragging a fixture window to it, switching with Enter, reopening on that desktop, and removing it. A separate probe moved a window owned by a different process. |
+| Lifecycle | Checked activation and Escape handling, the disabled readiness gate, teardown of the overview window, and eight open and close cycles with no growth in GDI or USER handles. The Alt+Tab smoke suite continued to pass. |
+
+Install the updated source and turn on **Replace Windows Task View** for the remaining physical checks. Test Win+Tab with the editor focused, hold the keys, then try Win+Tab, Escape, Alt+Tab, and a bare Windows key. Check Nimbus Start, Win+Ctrl+Left and Right, dragging across shelf pages, the **New desktop** button, and **Ctrl+M**. Turn off the setting and confirm the native Task View returns. The live smoke test does not load this version into Explorer through Windhawk. Windows 11 keeps its native Win+Tab route.
+
 ## End-to-end and compatibility checklist
 
 | Area | Verification | Status |

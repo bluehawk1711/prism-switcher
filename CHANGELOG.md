@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.5.0
+
+- Added an optional fullscreen Task View for Win+Tab on Windows 10 builds 19041 through 19045.
+- Added live window cards, desktop previews, and controls to create, rename, switch and remove desktops. Move windows by dragging or with Ctrl+M.
+- Reused Prism’s renderer and added a Win+Tab route through Explorer’s existing hotkey. Initialization failures return the shortcut to Windows.
+
 ## 0.4.1
 
 - Fixed the panel staying on screen when animated dismissal is enabled. The timer now finishes the animation after selecting a window or pressing Escape.

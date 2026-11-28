@@ -3,7 +3,9 @@ param(
     [Parameter(Mandatory)]
     [string]$WindhawkRoot,
 
-    [switch]$Smoke
+    [switch]$Smoke,
+
+    [switch]$TaskView
 )
 
 $ErrorActionPreference = 'Stop'
@@ -57,14 +59,18 @@ if ($LASTEXITCODE) {
 }
 Write-Host "Built $dll"
 
-if ($Smoke) {
+if ($Smoke -or $TaskView) {
     $fixture = Join-Path $PSScriptRoot 'smoke.cpp'
     $exe = Join-Path $output 'prism-smoke.exe'
     & $compiler @common -static -DWH_EDITING -Wno-unused-parameter $fixture @libraries -lpsapi -o $exe
     if ($LASTEXITCODE) {
         throw "Smoke compilation failed with exit code $LASTEXITCODE."
     }
-    & $exe
+    if ($TaskView) {
+        & $exe --task-view
+    } else {
+        & $exe
+    }
     if ($LASTEXITCODE) {
         throw "Smoke tests failed with exit code $LASTEXITCODE."
     }
